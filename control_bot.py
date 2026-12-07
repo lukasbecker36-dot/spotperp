@@ -10,6 +10,7 @@ import asyncio
 import html
 import json
 import logging
+import os
 import subprocess
 import time
 
@@ -230,19 +231,21 @@ class ControlBot:
 
     async def _cmd_balance(self) -> str:
         lines = []
-        if config.HL_SUBACCOUNT_ADDRESS:
+        hl_sub = os.environ.get("HL_SUBACCOUNT_ADDRESS") or config.HL_SUBACCOUNT_ADDRESS
+        aster_sub = os.environ.get("ASTER_SUBACCOUNT_ADDRESS") or config.ASTER_SUBACCOUNT_ADDRESS
+        if hl_sub:
             try:
-                b = await Hyperliquid(self._session).balances(config.HL_SUBACCOUNT_ADDRESS)
-                a = config.HL_SUBACCOUNT_ADDRESS
+                b = await Hyperliquid(self._session).balances(hl_sub)
+                a = hl_sub
                 lines.append(f"HL sub-account {a[:6]}..{a[-4:]}: " + ", ".join(f"{k} ${v:,.2f}" for k, v in b.items()))
             except VenueError as e:
                 lines.append(f"HL: {e}")
         else:
             lines.append("HL: HL_SUBACCOUNT_ADDRESS not set")
-        if config.ASTER_SUBACCOUNT_ADDRESS:
+        if aster_sub:
             try:
                 subs = await Aster(self._session, load_aster_credentials()).subaccounts()
-                want = config.ASTER_SUBACCOUNT_ADDRESS.lower()
+                want = aster_sub.lower()
                 sub = next((s for s in subs if (s.get("sourceAddr") or s.get("address") or "").lower() == want), None)
                 if sub is None:
                     lines.append(f"Aster: {want[:6]}.. is not a sub-account of the main account")
