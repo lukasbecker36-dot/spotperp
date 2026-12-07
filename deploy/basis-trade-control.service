@@ -1,5 +1,5 @@
 [Unit]
-Description=Basis Trade Telegram Control Bot
+Description=Funding-arb Telegram control bot
 After=network-online.target
 Wants=network-online.target
 

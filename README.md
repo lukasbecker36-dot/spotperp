@@ -1,53 +1,62 @@
-# spotperp — Aster perp ↔ MEXC spot basis trades
+# Funding-arb screener — Aster vs Hyperliquid perps
 
-Captures perp-spot basis (cash-and-carry) trades: short Aster DEX perps and
-buy MEXC spot when the perp trades at a premium, earning the basis as it
-converges plus funding. See `CLAUDE.md` for the full design.
+Watches every coin and stock listed as a perp on both **Aster** and **Hyperliquid** (main crypto dex +
+trade.xyz stocks), ranks the funding gap between the two venues net of trading costs, and **alerts on
+Telegram** when one is worth trading by hand: short the perp where longs pay more, long it where they pay
+less. It **never places orders**.
 
-## v1 behaviour
+It also keeps running the hourly **scam-candidate screen** (`scam_screen.py`); its
+`output/scam_log_*.csv` files feed the wake watch in the hyperdata repo.
 
-- **Manual control from Telegram.** The engine never enters on its own: a
-  continuously updated screener (`/screen`) ranks opportunities by executable
-  net edge (touch prices, both spreads, fees, slippage buffer, funding carry)
-  and you fire entries with `/enter SYMBOL NOTIONAL`.
-- **Maker entry, taker hedge.** Entries rest a post-only (GTX) sell on the
-  Aster perp joined to the best ask, repricing as the book moves; every fill
-  increment is instantly hedged with a MEXC spot IOC buy. Failed hedges are
-  unwound within a hard timeout.
-- **Two exit modes.** `/exit ID now` crosses both legs immediately;
-  `/exit ID passive [target_bps]` works a maker buy-back over time, only
-  resting while the closeable basis is at or below your target.
-- **Safety stops always on:** adverse-basis hard stop and max-hold timeout
-  force an aggressive close even on manual positions.
-- **Premium trades only** (short perp + long spot). Discount trades (margin
-  short-sell on MEXC) are designed for but not implemented.
-- **Paper mode by default**, with identical state machines and P&L accounting
-  against live market data. `/live YES` switches to real orders.
+This repo used to be the Aster/KuCoin spot-perp basis bot (`spotperp`). That was replaced on 2026-12-07;
+its code is on branch `claude/pensive-goldberg-q8221t`.
+
+## How the screener scores a pair
+
+- Funding is converted to a rate **per hour** on both venues (HL pays hourly; Aster every 1/4/8h).
+  `gap = Aster - HL`: positive means short Aster / long HL earns it.
+- Gaps are shown **now** (predicted), and realised over **24h / 3d / 7d** (settled history, refreshed
+  hourly for pairs with $100k+ 24h volume on both venues).
+- **Estimated gap** = the smallest of now / 24h / 3d, and only if all three point the same way.
+- **Net** = estimated gap held for 7 days, less a round trip: taker fees on four fills plus both
+  venues' spreads (HL impact prices). Shown annualised.
+- **Alert** when net clears `/alert` (default 25%/yr) with $500k+ 24h volume on both venues and venue
+  prices within 2%, held for 15 minutes. One alert per episode, then a note when it fades or flips.
+
+Backtest (30 days to 7 Dec 2026, 51 liquid pairs): most gaps are small (median 4%/yr); holding while a gap
+lasts made about -6% to +10%/yr on capital at 15-25bp round trips, carried by a few names (ASTER, SOPH,
+XMR, WLFI). Hence alerts, not auto-trading.
+
+## Telegram (`control_bot.py`)
+
+`/screen [n] | all` · `/pair SYMBOL` · `/alert on|off|30|vol 1000000` · `/balance` (the two arb
+sub-accounts) · `/scam` · `/status` · `/log` · `/start` `/stop YES` `/restart` · `/update`
 
 ## Layout
 
 | File | Purpose |
 |---|---|
-| `live_monitor.py` | engine: market data, screener, command queue, safety stops |
-| `executor.py` | entry/exit state machines, leg-risk handling, paper/live |
-| `exchange_client.py` | Aster perp + MEXC spot async REST clients |
-| `auth.py` | Aster EIP-712 agent signing, MEXC HMAC signing |
-| `screener.py` | executable-basis math, ranking, snapshot |
-| `position_manager.py` / `database.py` / `intents.py` | SQLite state, crash-safe intents |
-| `recovery.py` | startup reconciliation |
-| `control_bot.py` | Telegram bot (long polling, allowlist, YES confirms) |
-| `scripts/probe_*.py` | live API validation, run before trading |
-| `docs/deploy.md` | Hetzner/systemd deployment |
+| `live_monitor.py` | engine: funding scan (60s), funding history (hourly), scam screen (hourly) |
+| `funding_arb.py` | pairing, per-hour gaps, net edge, alert planner, message formats (pure, tested) |
+| `venues.py` | read-only Aster + Hyperliquid fetchers |
+| `control_bot.py` | Telegram bot |
+| `scam_screen.py` | scam-candidate screen + its CSV log |
+| `auth.py` / `notify.py` / `config.py` | signing, Telegram/Discord alerts, settings |
 
-## Quick start (development)
+## Sub-accounts
+
+The arb's money sits in sub-accounts: `HL_SUBACCOUNT_ADDRESS` and `ASTER_SUBACCOUNT_ADDRESS` in `.env`
+(read-only use today, for `/balance`). For trading later:
+
+- **Hyperliquid**: the main account's API wallet can trade a sub-account by sending the sub-account
+  address as `vaultAddress` on each order. No new key needed.
+- **Aster**: the main account's API wallet can NOT act for a sub-account: Aster ignores `user` and serves
+  the signer's own account (tested 2026-12-07). The sub-account needs its own API wallet, created while
+  logged into the sub-account. The main wallet's `getSubAccountList` does show sub-account balances.
+
+## Development
 
 ```bash
-python3.11 -m venv .venv
-.venv/bin/pip install -e ".[dev]"
+python3.11 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/python -m pytest
-cp .env.example .env   # fill in keys
-.venv/bin/python scripts/probe_mexc.py
-.venv/bin/python scripts/probe_aster.py
-.venv/bin/python live_monitor.py     # paper mode by default
-.venv/bin/python control_bot.py
 ```

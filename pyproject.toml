@@ -1,7 +1,7 @@
 [project]
 name = "spotperp"
 version = "0.1.0"
-description = "Perp-spot basis trades: Aster DEX perps vs MEXC spot"
+description = "Perp-perp funding-arb screener: Aster vs Hyperliquid (alerts only) + scam screen"
 requires-python = ">=3.11"
 dependencies = [
     "aiohttp>=3.9",
@@ -17,10 +17,7 @@ dev = [
 
 [tool.setuptools]
 py-modules = [
-    "config", "auth", "exchange_client", "screener", "executor",
-    "position_manager", "database", "intents", "recovery",
-    "live_monitor", "control_bot", "notify", "funding", "book", "recon",
-    "equity", "advisor",
+    "config", "auth", "venues", "funding_arb", "live_monitor", "control_bot", "notify", "scam_screen",
 ]
 
 [tool.pytest.ini_options]

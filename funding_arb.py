@@ -1,0 +1,317 @@
+"""Perp-perp funding arbitrage between Aster and Hyperliquid: the pure part.
+
+The trade: on a coin listed on both venues, short the perp where longs pay more funding and long it where
+they pay less. Prices cancel (both legs track the same underlying); what's left is the funding gap, less
+fees and spreads on four fills (entry + exit on both venues) and the drift between the two venues' prices.
+
+Conventions (both venues): a positive funding rate means longs pay shorts.
+  HL      pays every hour; the ctx `funding` is the current hour's predicted rate.
+  Aster   pays every 1/4/8h (per symbol); `lastFundingRate` is the predicted rate for the next print.
+Everything here is converted to a rate PER HOUR, so `gap = aster/h - hl/h`:
+  gap > 0  -> Aster longs pay more: SHORT Aster, LONG HL earns `gap` per hour per $1 a side
+  gap < 0  -> LONG Aster, SHORT HL earns `-gap`
+
+This module never trades and does no I/O: live_monitor.py feeds it venue data and sends what it returns.
+"""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import asdict, dataclass, field
+
+import config
+
+HOURS_PER_YEAR = 8760.0
+# Aster names a few stocks differently from HL's xyz dex.
+HL_TO_ASTER_BASE = {"SMSN": "SAMSUNG", "SKHX": "SKHYNIX", "BB": "BBX"}
+
+
+@dataclass(frozen=True)
+class Pair:
+    key: str              # display name: "BTC", "kPEPE", "xyz:TSLA"
+    hl_coin: str          # HL coin as the API names it ("BTC", "kPEPE", "xyz:TSLA")
+    aster_symbol: str     # "BTCUSDT", "1000PEPEUSDT", "TSLAUSDT"
+    kind: str             # "coin" | "stock"
+    scale: float = 1.0    # Aster price / HL price (1000 for 1000PEPE vs kPEPE: both are 1000 coins, so 1.0)
+
+
+def match_pairs(aster_symbols: dict[str, dict], hl_universe: dict[str, list[str]]) -> list[Pair]:
+    """Coins/stocks listed on both venues.
+
+    aster_symbols: {symbol: {"base": str, "stock": bool}} for TRADING USDT perps.
+    hl_universe:   {dex: [coin names as HL returns them]} ("" = the main crypto dex).
+    Crypto perps on HL's main dex pair with Aster coin perps; HIP-3 (e.g. xyz) stocks/ETFs pair with Aster
+    stock/ETF perps only (Aster's BBUSDT is a coin, BlackBerry is BBXUSDT)."""
+    out: list[Pair] = []
+    seen: set[str] = set()
+    for dex, coins in hl_universe.items():
+        for name in coins:
+            base = name.split(":")[-1]
+            stock = bool(dex)
+            cands = [(HL_TO_ASTER_BASE.get(base, base) if stock else base) + "USDT"]
+            if not stock and base.startswith("k") and base[1:].isupper():
+                cands.append("1000" + base[1:] + "USDT")      # HL kPEPE = 1000 PEPE = Aster 1000PEPEUSDT
+            for sym in cands:
+                info = aster_symbols.get(sym)
+                if info is None or info["stock"] != stock or sym in seen:
+                    continue
+                seen.add(sym)
+                out.append(Pair(key=name, hl_coin=name, aster_symbol=sym, kind="stock" if stock else "coin"))
+                break
+    return out
+
+
+def window_rate(prints: list[tuple[int, float]], now_ms: int, hours: float, interval_h: float = 1.0) -> float | None:
+    """Mean funding per hour over the last `hours`, from settled prints [(time_ms, rate per print)].
+    A print at time t pays for the `interval_h` hours before t. None if the window isn't covered."""
+    start = now_ms - hours * 3_600_000
+    inside = [r for t, r in prints if start < t <= now_ms]
+    if not prints or min(t for t, _ in prints) > start + interval_h * 3_600_000:
+        return None                                   # history doesn't reach back far enough
+    return sum(inside) / hours
+
+
+@dataclass
+class Row:
+    key: str
+    aster_symbol: str
+    kind: str
+    aster_now_h: float          # predicted, per hour
+    hl_now_h: float
+    gap_now_h: float            # aster - hl, per hour
+    gap_24h_h: float | None
+    gap_3d_h: float | None
+    gap_7d_h: float | None
+    direction: int              # +1 short Aster / long HL, -1 long Aster / short HL, 0 = no consistent gap
+    est_gap_h: float            # conservative per-hour gap expected over the hold (0 if signs disagree)
+    cost_bps: float             # round trip: taker fees on 4 fills + both spreads
+    net_hold_bps: float         # est gap over HOLD hours, minus costs
+    net_apr: float              # that, annualised
+    price_gap_bps: float        # Aster mid vs HL mid
+    aster_spread_bps: float
+    hl_spread_bps: float
+    aster_vol: float
+    hl_vol: float
+    aster_interval_h: float
+    next_aster_ms: int
+    alertable: bool = False
+    why_not: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def direction_label(direction: int) -> str:
+    return {1: "short Aster / long HL", -1: "long Aster / short HL"}.get(direction, "no consistent gap")
+
+
+def short_dir(direction: int) -> str:
+    return {1: "S.Ast L.HL", -1: "L.Ast S.HL"}.get(direction, "-")
+
+
+def taker_fee_hl(kind: str) -> float:
+    return config.HL_TAKER_FEE_STOCK if kind == "stock" else config.HL_TAKER_FEE
+
+
+def taker_fee_aster(kind: str) -> float:
+    return config.ASTER_TAKER_FEE_STOCK if kind == "stock" else config.ASTER_TAKER_FEE
+
+
+def estimate(now_h: float, g24: float | None, g3d: float | None) -> tuple[int, float]:
+    """(direction, conservative per-hour gap): the predicted gap counts only if the last 24h and 3 days
+    paid the same way, and then only the smallest of the three in size."""
+    vals = [v for v in (now_h, g24, g3d) if v is not None]
+    if len(vals) < 3 or now_h == 0:
+        return 0, 0.0
+    sign = 1 if now_h > 0 else -1
+    if any((v > 0) != (sign > 0) or v == 0 for v in vals):
+        return 0, 0.0
+    return sign, sign * min(abs(v) for v in vals)
+
+
+def build_row(pair: Pair, *, aster_rate: float, aster_interval_h: float, next_aster_ms: int, hl_rate_h: float,
+              aster_bid: float, aster_ask: float, hl_bid: float, hl_ask: float, aster_vol: float, hl_vol: float,
+              aster_hist: list[tuple[int, float]] | None, hl_hist: list[tuple[int, float]] | None,
+              now_ms: int) -> Row:
+    a_h = aster_rate / aster_interval_h
+    gap_now = a_h - hl_rate_h
+
+    def gap(hours: float) -> float | None:
+        if not aster_hist or not hl_hist:
+            return None
+        a = window_rate(aster_hist, now_ms, hours, aster_interval_h)
+        h = window_rate(hl_hist, now_ms, hours, 1.0)
+        return None if a is None or h is None else a - h
+
+    g24, g3d, g7d = gap(24), gap(72), gap(168)
+    direction, est = estimate(gap_now, g24, g3d)
+    a_mid = (aster_bid + aster_ask) / 2 if aster_bid > 0 and aster_ask > 0 else 0.0
+    h_mid = (hl_bid + hl_ask) / 2 if hl_bid > 0 and hl_ask > 0 else 0.0
+    a_spread = (aster_ask - aster_bid) / a_mid * 1e4 if a_mid else math.inf
+    h_spread = (hl_ask - hl_bid) / h_mid * 1e4 if h_mid else math.inf
+    cost = 2 * (taker_fee_aster(pair.kind) + taker_fee_hl(pair.kind)) * 1e4 + a_spread + h_spread
+    net = abs(est) * config.FUNDING_HOLD_HOURS * 1e4 - cost
+    row = Row(key=pair.key, aster_symbol=pair.aster_symbol, kind=pair.kind, aster_now_h=a_h, hl_now_h=hl_rate_h,
+              gap_now_h=gap_now, gap_24h_h=g24, gap_3d_h=g3d, gap_7d_h=g7d, direction=direction, est_gap_h=est,
+              cost_bps=cost, net_hold_bps=net,
+              net_apr=net / 1e4 / config.FUNDING_HOLD_HOURS * HOURS_PER_YEAR if math.isfinite(net) else -math.inf,
+              price_gap_bps=(a_mid / h_mid - 1) * 1e4 if a_mid and h_mid else 0.0,
+              aster_spread_bps=a_spread, hl_spread_bps=h_spread, aster_vol=aster_vol, hl_vol=hl_vol,
+              aster_interval_h=aster_interval_h, next_aster_ms=next_aster_ms)
+    row.why_not = why_not(row)
+    row.alertable = not row.why_not
+    return row
+
+
+def why_not(r: Row, min_apr: float | None = None, min_vol: float | None = None) -> str:
+    """'' if the row clears the alert bar, else the first reason it doesn't."""
+    min_apr = config.FUNDING_ALERT_MIN_APR if min_apr is None else min_apr
+    min_vol = config.FUNDING_ALERT_MIN_VOLUME_USD if min_vol is None else min_vol
+    if r.gap_24h_h is None or r.gap_3d_h is None:
+        return "no funding history yet"
+    if r.direction == 0:
+        return "gap now / 24h / 3d disagree"
+    if min(r.aster_vol, r.hl_vol) < min_vol:
+        return f"volume < ${min_vol / 1e3:.0f}k on one venue"
+    if abs(r.price_gap_bps) > config.FUNDING_MAX_PRICE_GAP_BPS:
+        return f"venues {r.price_gap_bps:+.0f}bp apart"
+    if r.net_apr < min_apr:
+        return f"net {r.net_apr:+.0%}/yr < {min_apr:.0%}"
+    return ""
+
+
+# ── settings (/alert in the control bot writes them; the engine re-reads every scan) ──
+
+def load_settings() -> dict:
+    import json
+    d = {"alerts": config.FUNDING_ALERTS, "min_apr": config.FUNDING_ALERT_MIN_APR,
+         "min_vol": config.FUNDING_ALERT_MIN_VOLUME_USD}
+    try:
+        d.update(json.loads(config.FUNDING_SETTINGS_FILE.read_text()))
+    except (FileNotFoundError, ValueError):
+        pass
+    return d
+
+
+def save_settings(**changes) -> dict:
+    import json
+    d = load_settings()
+    d.update(changes)
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    config.FUNDING_SETTINGS_FILE.write_text(json.dumps(d))
+    return d
+
+
+# ── alerts ──
+
+@dataclass
+class AlertState:
+    """Per pair: when it first cleared the bar this episode, and whether that was alerted."""
+    since_ms: dict[str, int] = field(default_factory=dict)
+    alerted: dict[str, dict] = field(default_factory=dict)     # key -> {"dir", "ms", "apr"}
+
+    @classmethod
+    def load(cls, d: dict | None) -> "AlertState":
+        d = d or {}
+        return cls(since_ms={k: int(v) for k, v in (d.get("since_ms") or {}).items()},
+                   alerted=dict(d.get("alerted") or {}))
+
+    def dump(self) -> dict:
+        return {"since_ms": self.since_ms, "alerted": self.alerted}
+
+
+def plan_alerts(rows: list[Row], state: AlertState, now_ms: int, *, min_apr: float, min_vol: float,
+                sustain_s: float | None = None) -> list[str]:
+    """Messages to send this pass (and update `state`):
+    - NEW: a pair has cleared the bar (net APR, volume, consistent direction) for `sustain_s` in a row;
+      alerted once per episode.
+    - FADED: an alerted pair has dropped below half the bar, or its direction flipped -> one closing note,
+      and the pair re-arms."""
+    sustain_s = config.FUNDING_ALERT_SUSTAIN_SECONDS if sustain_s is None else sustain_s
+    msgs: list[str] = []
+    for r in rows:
+        ok = not why_not(r, min_apr, min_vol)
+        prev = state.alerted.get(r.key)
+        if ok:
+            state.since_ms.setdefault(r.key, now_ms)
+        else:
+            state.since_ms.pop(r.key, None)
+        if prev is not None:
+            flipped = r.direction != 0 and r.direction != prev["dir"]
+            if flipped or (r.net_apr < min_apr / 2 and not ok) or r.gap_3d_h is None:
+                msgs.append(format_faded(r, prev, now_ms))
+                del state.alerted[r.key]
+            continue
+        if ok and now_ms - state.since_ms[r.key] >= sustain_s * 1000:
+            state.alerted[r.key] = {"dir": r.direction, "ms": now_ms, "apr": r.net_apr}
+            msgs.append(format_alert(r))
+    live = {r.key for r in rows}
+    for k in list(state.since_ms):
+        if k not in live:
+            del state.since_ms[k]
+    return msgs
+
+
+# ── formatting ──
+
+def apr(rate_h: float | None) -> str:
+    return "  -  " if rate_h is None else f"{rate_h * HOURS_PER_YEAR:+.0%}"
+
+
+def _ago(ms: int, now_ms: int) -> str:
+    h = (now_ms - ms) / 3_600_000
+    return f"{h:.0f}h" if h >= 1 else f"{h * 60:.0f}m"
+
+
+def format_alert(r: Row) -> str:
+    nxt = time.strftime("%H:%M UTC", time.gmtime(r.next_aster_ms / 1000)) if r.next_aster_ms else "?"
+    return (f"💸 funding arb: {r.key} ({r.aster_symbol}) — {direction_label(r.direction)}\n"
+            f"gap now {apr(r.gap_now_h)}/yr (Aster {apr(r.aster_now_h)}, HL {apr(r.hl_now_h)}); "
+            f"24h {apr(r.gap_24h_h)}, 3d {apr(r.gap_3d_h)}, 7d {apr(r.gap_7d_h)}\n"
+            f"est. net {r.net_hold_bps / 100:+.2f}% over {config.FUNDING_HOLD_HOURS / 24:.0f}d after "
+            f"{r.cost_bps / 100:.2f}% round-trip costs ({r.net_apr:+.0%}/yr)\n"
+            f"Aster pays every {r.aster_interval_h:g}h, next {nxt} · prices: Aster {r.price_gap_bps:+.0f}bp vs HL · "
+            f"spreads {r.aster_spread_bps:.0f}/{r.hl_spread_bps:.0f}bp\n"
+            f"24h volume: Aster ${r.aster_vol / 1e6:.1f}M · HL ${r.hl_vol / 1e6:.1f}M · /pair {r.key}")
+
+
+def format_faded(r: Row, prev: dict, now_ms: int) -> str:
+    why = ("direction flipped" if r.direction not in (0, prev["dir"])
+           else "history unavailable" if r.gap_3d_h is None
+           else f"net now {r.net_apr:+.0%}/yr")
+    return (f"↘️ funding arb {r.key}: gap faded ({why}) — alerted {_ago(prev['ms'], now_ms)} ago at "
+            f"{prev['apr']:+.0%}/yr, {direction_label(prev['dir'])}. Gap now {apr(r.gap_now_h)}, 24h {apr(r.gap_24h_h)}, "
+            f"3d {apr(r.gap_3d_h)}.")
+
+
+def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_all: bool = False) -> str:
+    """rows: Row dicts from the snapshot, best net first."""
+    pick = rows if show_all else [r for r in rows if r["direction"] != 0]
+    pick = pick[:n]
+    if not pick:
+        return f"no pair with a consistent funding gap right now ({age_s:.0f}s old)"
+    lines = [f"HL vs Aster funding gaps, %/yr (Aster minus HL; + = short Aster). {age_s:.0f}s old",
+             f"net = est. gap over {config.FUNDING_HOLD_HOURS / 24:.0f}d less round-trip costs; alert at {min_apr:.0%}",
+             f"{'pair':<12}{'dir':<11}{'now':>6}{'24h':>6}{'3d':>6}{'7d':>6}{'net':>6}  flag"]
+    for r in pick:
+        flag = "ALERT" if r["alertable"] else r["why_not"][:22]
+        lines.append(f"{r['key'][:11]:<12}{short_dir(r['direction']):<11}{apr(r['gap_now_h']):>6}{apr(r['gap_24h_h']):>6}"
+                     f"{apr(r['gap_3d_h']):>6}{apr(r['gap_7d_h']):>6}{r['net_apr']:>+6.0%}  {flag}")
+    lines.append("/pair SYM for detail · /screen all for every pair")
+    return "\n".join(lines)
+
+
+def format_pair(r: dict, age_s: float) -> str:
+    nxt = time.strftime("%H:%M UTC", time.gmtime(r["next_aster_ms"] / 1000)) if r["next_aster_ms"] else "?"
+    return (f"{r['key']} (HL) / {r['aster_symbol']} (Aster) — {direction_label(r['direction'])} ({age_s:.0f}s old)\n"
+            f"funding now, %/yr: Aster {apr(r['aster_now_h'])} (pays every {r['aster_interval_h']:g}h, next {nxt}), "
+            f"HL {apr(r['hl_now_h'])}\n"
+            f"gap (Aster - HL): now {apr(r['gap_now_h'])}, 24h {apr(r['gap_24h_h'])}, 3d {apr(r['gap_3d_h'])}, "
+            f"7d {apr(r['gap_7d_h'])}\n"
+            f"est. gap used {apr(r['est_gap_h'])} (smallest of now/24h/3d, only if all agree)\n"
+            f"round trip {r['cost_bps']:.1f}bp (taker fees x4 + spreads Aster {r['aster_spread_bps']:.1f}bp, "
+            f"HL {r['hl_spread_bps']:.1f}bp)\n"
+            f"net over {config.FUNDING_HOLD_HOURS / 24:.0f}d {r['net_hold_bps']:+.0f}bp = {r['net_apr']:+.0%}/yr\n"
+            f"prices: Aster {r['price_gap_bps']:+.1f}bp vs HL · 24h volume Aster ${r['aster_vol'] / 1e6:.2f}M, "
+            f"HL ${r['hl_vol'] / 1e6:.2f}M\n"
+            + (f"alert: {'clears the bar' if r['alertable'] else r['why_not']}"))

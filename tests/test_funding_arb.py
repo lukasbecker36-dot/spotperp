@@ -1,0 +1,130 @@
+"""Funding-arb screener: pairing, funding windows, net edge, alerts, and the bot's read commands."""
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+
+import config
+import control_bot
+import funding_arb as fa
+
+H = 3_600_000
+NOW = 1_800_000_000_000
+
+
+def test_pairs_match_coins_to_coins_and_stocks_to_stocks():
+    aster = {"BTCUSDT": {"base": "BTC", "stock": False}, "1000PEPEUSDT": {"base": "1000PEPE", "stock": False},
+             "BBUSDT": {"base": "BB", "stock": False}, "BBXUSDT": {"base": "BBX", "stock": True},
+             "TSLAUSDT": {"base": "TSLA", "stock": True}, "SAMSUNGUSDT": {"base": "SAMSUNG", "stock": True},
+             "ONLYASTERUSDT": {"base": "X", "stock": False}}
+    hl = {"": ["BTC", "kPEPE", "BB", "ETH"], "xyz": ["xyz:TSLA", "xyz:BB", "xyz:SMSN", "xyz:NVDA"]}
+    got = {p.key: (p.aster_symbol, p.kind) for p in fa.match_pairs(aster, hl)}
+    assert got == {"BTC": ("BTCUSDT", "coin"), "kPEPE": ("1000PEPEUSDT", "coin"), "BB": ("BBUSDT", "coin"),
+                   "xyz:TSLA": ("TSLAUSDT", "stock"), "xyz:BB": ("BBXUSDT", "stock"),
+                   "xyz:SMSN": ("SAMSUNGUSDT", "stock")}
+
+
+def test_window_rate_is_per_hour_and_needs_coverage():
+    hourly = [(NOW - i * H, 0.0001) for i in range(48)]
+    assert fa.window_rate(hourly, NOW, 24) == pytest.approx(0.0001)
+    eight = [(NOW - i * 8 * H, 0.0008) for i in range(10)]          # 8 bp per 8h = 1 bp/h
+    assert fa.window_rate(eight, NOW, 24, 8) == pytest.approx(0.0001)
+    assert fa.window_rate(hourly, NOW, 72) is None                   # only 48h of history
+
+
+def _row(aster_rate=0.0016, hl_rate=0.00001, aster_hist_rate=0.0016, hl_hist_rate=0.00001, interval=8.0,
+         vol=5e6, aster_px=(100.0, 100.02), hl_px=(100.0, 100.02), kind="coin"):
+    pair = fa.Pair("XYZ", "XYZ", "XYZUSDT", kind)
+    ah = [(NOW - i * int(interval) * H, aster_hist_rate) for i in range(int(200 / interval))]
+    hh = [(NOW - i * H, hl_hist_rate) for i in range(200)]
+    return fa.build_row(pair, aster_rate=aster_rate, aster_interval_h=interval, next_aster_ms=NOW + H,
+                        hl_rate_h=hl_rate, aster_bid=aster_px[0], aster_ask=aster_px[1], hl_bid=hl_px[0],
+                        hl_ask=hl_px[1], aster_vol=vol, hl_vol=vol, aster_hist=ah, hl_hist=hh, now_ms=NOW)
+
+
+def test_row_direction_and_net_edge():
+    r = _row()                       # Aster 16bp/8h = 2bp/h, HL 0.1bp/h -> gap 1.9bp/h, short Aster
+    assert r.direction == 1 and r.est_gap_h == pytest.approx(0.00019)
+    assert r.cost_bps == pytest.approx(2 * (3.5 + 4.5) + 2 + 2, abs=0.05)
+    assert r.net_hold_bps == pytest.approx(1.9 * 168 - r.cost_bps, rel=1e-3)
+    assert r.alertable and r.net_apr > 1.0
+    flipped = _row(aster_rate=-0.0016, hl_rate=0.0001, aster_hist_rate=-0.0016, hl_hist_rate=0.0001)
+    assert flipped.direction == -1 and flipped.alertable
+
+
+def test_disagreeing_gaps_or_thin_volume_never_alert():
+    r = _row(aster_hist_rate=-0.0016)            # predicted gap positive, history negative
+    assert r.direction == 0 and not r.alertable and "disagree" in r.why_not
+    thin = _row(vol=100_000)
+    assert not thin.alertable and "volume" in thin.why_not
+    apart = _row(aster_px=(103.0, 103.02))
+    assert not apart.alertable and "apart" in apart.why_not
+    small = _row(aster_rate=0.00012, aster_hist_rate=0.00012)    # ~1.5bp/h... no: 0.15bp/h gap -> below costs
+    assert small.net_apr < config.FUNDING_ALERT_MIN_APR and not small.alertable
+
+
+def test_alert_after_sustain_once_then_fade_and_rearm():
+    st = fa.AlertState()
+    kw = dict(min_apr=0.25, min_vol=500_000, sustain_s=900)
+    good = _row()
+    assert fa.plan_alerts([good], st, NOW, **kw) == []                       # just started clearing the bar
+    assert fa.plan_alerts([good], st, NOW + 600_000, **kw) == []
+    msgs = fa.plan_alerts([good], st, NOW + 900_000, **kw)
+    assert len(msgs) == 1 and "short Aster / long HL" in msgs[0] and "XYZ" in msgs[0]
+    assert fa.plan_alerts([good], st, NOW + 2_000_000, **kw) == []          # once per episode
+    weak = _row(aster_rate=0.0002, aster_hist_rate=0.0002)
+    faded = fa.plan_alerts([weak], st, NOW + 3_000_000, **kw)
+    assert len(faded) == 1 and "faded" in faded[0] and "XYZ" not in st.alerted
+    st2 = fa.AlertState.load(json.loads(json.dumps(st.dump())))             # survives a restart
+    assert fa.plan_alerts([good], st2, NOW + 4_000_000, **kw) == []          # re-armed: sustain again
+    assert len(fa.plan_alerts([good], st2, NOW + 4_900_000, **kw)) == 1
+
+
+def test_direction_flip_closes_the_episode():
+    st = fa.AlertState()
+    kw = dict(min_apr=0.25, min_vol=500_000, sustain_s=0)
+    assert len(fa.plan_alerts([_row()], st, NOW, **kw)) == 1
+    flip = _row(aster_rate=-0.0016, hl_rate=0.0001, aster_hist_rate=-0.0016, hl_hist_rate=0.0001)
+    msgs = fa.plan_alerts([flip], st, NOW + H, **kw)
+    assert len(msgs) == 1 and "direction flipped" in msgs[0]
+
+
+def test_settings_round_trip(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "FUNDING_SETTINGS_FILE", tmp_path / "s.json")
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    assert fa.load_settings()["min_apr"] == config.FUNDING_ALERT_MIN_APR
+    fa.save_settings(min_apr=0.4, alerts=False)
+    s = fa.load_settings()
+    assert s["min_apr"] == 0.4 and s["alerts"] is False
+
+
+def _snap(tmp_path, monkeypatch, rows):
+    p = tmp_path / "f.json"
+    p.write_text(json.dumps({"ts_ms": int(time.time() * 1000), "rows": [r.to_dict() for r in rows],
+                             "n_pairs": len(rows), "history_pairs": len(rows),
+                             "settings": {"alerts": True, "min_apr": 0.25, "min_vol": 5e5}}))
+    monkeypatch.setattr(config, "FUNDING_SNAPSHOT_FILE", p)
+
+
+def test_bot_screen_and_pair(tmp_path, monkeypatch):
+    good, none = _row(), _row(aster_hist_rate=-0.0016)
+    none.key, none.aster_symbol = "xyz:TSLA", "TSLAUSDT"
+    _snap(tmp_path, monkeypatch, [good, none])
+    bot = control_bot.ControlBot.__new__(control_bot.ControlBot)
+    board = bot._cmd_screen([])
+    assert "XYZ" in board and "S.Ast L.HL" in board and "ALERT" in board and "TSLA" not in board
+    assert "xyz:TSLA" in bot._cmd_screen(["all"])
+    assert "short Aster / long HL" in bot._cmd_pair(["xyzusdt"])
+    assert "TSLAUSDT" in bot._cmd_pair(["TSLA"])
+    assert "isn't listed" in bot._cmd_pair(["NOPE"])
+
+
+def test_bot_alert_settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "FUNDING_SETTINGS_FILE", tmp_path / "s.json")
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    bot = control_bot.ControlBot.__new__(control_bot.ControlBot)
+    assert "30%/yr" in bot._cmd_alert(["30"])
+    assert "OFF" in bot._cmd_alert(["off"])
+    assert "$1,000k" in bot._cmd_alert(["vol", "1000000"])
