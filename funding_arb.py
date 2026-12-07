@@ -324,6 +324,6 @@ def format_pair(r: dict, age_s: float) -> str:
             f"round trip {r['cost_bps']:.1f}bp (taker fees x4 + spreads Aster {r['aster_spread_bps']:.1f}bp, "
             f"HL {r['hl_spread_bps']:.1f}bp)\n"
             + _net_line(r)
-            + f"prices:Aster {r['price_gap_bps']:+.1f}bp vs HL · 24h volume Aster ${r['aster_vol'] / 1e6:.2f}M, "
+            + f"prices: Aster {r['price_gap_bps']:+.1f}bp vs HL · 24h volume Aster ${r['aster_vol'] / 1e6:.2f}M, "
             f"HL ${r['hl_vol'] / 1e6:.2f}M\n"
             + (f"alert: {'clears the bar' if r['alertable'] else r['why_not']}"))

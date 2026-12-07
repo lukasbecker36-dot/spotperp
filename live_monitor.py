@@ -26,6 +26,7 @@ from venues import Aster, Hyperliquid, VenueError
 log = logging.getLogger("live_monitor")
 VOLUME_REFRESH_SECONDS = 300
 HISTORY_DAYS = 8
+HL_HISTORY_PAUSE_S = 3.0          # ~20 HL calls/min from this loop, well inside the per-IP budget
 
 
 def _write_json(path, obj) -> None:
@@ -142,17 +143,30 @@ class Engine:
         n = 0
         for p in list(self.pairs):
             m = self.hl_mkts.get(p.hl_coin)
-            if not m or min(m["vol"], self.aster_vol.get(p.aster_symbol, 0)) < config.FUNDING_HISTORY_MIN_VOLUME_USD:
+            tracked = p.hl_coin in self.hl_hist           # keep a pair once its volume briefly dips
+            if not m or (not tracked and min(m["vol"], self.aster_vol.get(p.aster_symbol, 0))
+                         < config.FUNDING_HISTORY_MIN_VOLUME_USD):
                 continue
             try:
-                self.aster_hist[p.aster_symbol] = await self.aster.funding_history(p.aster_symbol, start)
+                # After the first full 8-day pull, fetch only prints since the last one: HL's /info weight
+                # budget is per IP and shared with the other bots on this box.
+                self.aster_hist[p.aster_symbol] = await self._extend(
+                    self.aster_hist.get(p.aster_symbol), start, lambda s: self.aster.funding_history(p.aster_symbol, s))
                 await asyncio.sleep(0.3)
-                self.hl_hist[p.hl_coin] = await self.hl.funding_history(p.hl_coin, start)
-                await asyncio.sleep(1.5)                 # HL /info weight budget
+                self.hl_hist[p.hl_coin] = await self._extend(
+                    self.hl_hist.get(p.hl_coin), start, lambda s: self.hl.funding_history(p.hl_coin, s))
+                await asyncio.sleep(HL_HISTORY_PAUSE_S)
                 n += 1
             except VenueError as e:
                 log.warning("history %s: %s", p.key, e)
+                await asyncio.sleep(30)                  # rate-limited: back off before the next pair
         return n
+
+    @staticmethod
+    async def _extend(prev, start_ms, fetch):
+        since = prev[-1][0] + 1 if prev else start_ms
+        new = await fetch(since)
+        return [x for x in (prev or []) + new if x[0] >= start_ms]
 
     # ── scam screen (as before; nothing is held now, so no open positions to flag) ──
     async def _scam_loop(self) -> None:

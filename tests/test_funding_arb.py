@@ -142,3 +142,15 @@ def test_unscored_pair_shows_todays_gap_not_a_costs_only_net():
     assert f"{held:+.0f}bp" in out
     board = fa.format_board([d], 15, 5, 0.25, show_all=True)
     assert "—" in board.splitlines()[3]
+
+
+async def test_history_extends_incrementally_and_trims_to_the_window():
+    import live_monitor
+    calls = []
+
+    async def fetch(since):
+        calls.append(since)
+        return [(since + 5, 0.1)]
+    got = await live_monitor.Engine._extend([(100, 0.0), (200, 0.0)], 150, fetch)
+    assert calls == [201] and got == [(200, 0.0), (206, 0.1)]
+    assert await live_monitor.Engine._extend(None, 150, fetch) == [(155, 0.1)] and calls[-1] == 150
