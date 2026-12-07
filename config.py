@@ -60,6 +60,9 @@ FUNDING_ALERTS = os.environ.get("FUNDING_ALERTS", "1").strip().lower() not in ("
 SCAM_SCREEN = os.environ.get("SCAM_SCREEN", "1").strip().lower() not in (
     "0", "false", "no", "off", ""
 )
+# Telegram alerts from the screen. Off by default (Dec 2026: not trading these coins); the sweep, the
+# /scam board and the scam_log CSV (read by hyperdata's wake watch) keep running either way.
+SCAM_ALERTS = os.environ.get("SCAM_ALERTS", "0").strip().lower() in ("1", "true", "yes", "on")
 SCAM_SCREEN_INTERVAL_SECONDS = float(os.environ.get("SCAM_SCREEN_INTERVAL_SECONDS", "3600"))
 # Market caps (CoinGecko) and daily candles: slow-moving, and CoinGecko's free
 # tier rate-limits hard (~10 calls/min). Optional demo key: COINGECKO_API_KEY.

@@ -177,7 +177,7 @@ class Engine:
                 config.SCAM_SNAPSHOT_FILE.write_text(json.dumps(
                     scam_screen.snapshot(rows, alerted, now)
                 ))
-                if message:
+                if message and config.SCAM_ALERTS:
                     await self.notifier.alert(message)
                 try:
                     scam_screen.log_sweep(metrics, rows, now)
