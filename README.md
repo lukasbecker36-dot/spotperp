@@ -16,7 +16,7 @@ its code is on branch `claude/pensive-goldberg-q8221t`.
 - Funding is converted to a rate **per hour** on both venues (HL pays hourly; Aster every 1/4/8h).
   `gap = Aster - HL`: positive means short Aster / long HL earns it.
 - Gaps are shown **now** (predicted), and realised over **24h / 3d / 7d** (settled history, refreshed
-  hourly for pairs with $100k+ 24h volume on both venues).
+  hourly for pairs with $10k+ 24h volume on both venues).
 - **Estimated gap** = the smallest of now / 24h / 3d, and only if all three point the same way.
 - **Net** = estimated gap held for 7 days, less a round trip: taker fees on four fills plus both
   venues' spreads (HL impact prices). Shown annualised.

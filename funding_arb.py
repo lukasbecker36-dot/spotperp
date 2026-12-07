@@ -296,9 +296,21 @@ def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_al
     for r in pick:
         flag = "ALERT" if r["alertable"] else r["why_not"][:22]
         lines.append(f"{r['key'][:11]:<12}{short_dir(r['direction']):<11}{apr(r['gap_now_h']):>6}{apr(r['gap_24h_h']):>6}"
-                     f"{apr(r['gap_3d_h']):>6}{apr(r['gap_7d_h']):>6}{r['net_apr']:>+6.0%}  {flag}")
+                     f"{apr(r['gap_3d_h']):>6}{apr(r['gap_7d_h']):>6}{(format(r['net_apr'], '+.0%') if r['direction'] else '—'):>6}  {flag}")
     lines.append("/pair SYM for detail · /screen all for every pair")
     return "\n".join(lines)
+
+
+def _net_line(r: dict) -> str:
+    days = config.FUNDING_HOLD_HOURS / 24
+    if r["direction"] != 0:
+        return f"net over {days:.0f}d {r['net_hold_bps']:+.0f}bp = {r['net_apr']:+.0%}/yr\n"
+    # No estimate (history missing, or the gaps disagree): a costs-only net reads like a losing trade, so show
+    # what today's gap alone would make over the hold instead.
+    held = abs(r["gap_now_h"]) * config.FUNDING_HOLD_HOURS * 1e4 - r["cost_bps"]
+    way = (r["gap_now_h"] > 0) - (r["gap_now_h"] < 0)
+    return (f"net: not scored ({r['why_not']}). If today's gap held {days:.0f}d: {held:+.0f}bp = "
+            f"{held / 1e4 / config.FUNDING_HOLD_HOURS * HOURS_PER_YEAR:+.0%}/yr, {direction_label(way)}\n")
 
 
 def format_pair(r: dict, age_s: float) -> str:
@@ -311,7 +323,7 @@ def format_pair(r: dict, age_s: float) -> str:
             f"est. gap used {apr(r['est_gap_h'])} (smallest of now/24h/3d, only if all agree)\n"
             f"round trip {r['cost_bps']:.1f}bp (taker fees x4 + spreads Aster {r['aster_spread_bps']:.1f}bp, "
             f"HL {r['hl_spread_bps']:.1f}bp)\n"
-            f"net over {config.FUNDING_HOLD_HOURS / 24:.0f}d {r['net_hold_bps']:+.0f}bp = {r['net_apr']:+.0%}/yr\n"
-            f"prices: Aster {r['price_gap_bps']:+.1f}bp vs HL · 24h volume Aster ${r['aster_vol'] / 1e6:.2f}M, "
+            + _net_line(r)
+            + f"prices:Aster {r['price_gap_bps']:+.1f}bp vs HL · 24h volume Aster ${r['aster_vol'] / 1e6:.2f}M, "
             f"HL ${r['hl_vol'] / 1e6:.2f}M\n"
             + (f"alert: {'clears the bar' if r['alertable'] else r['why_not']}"))

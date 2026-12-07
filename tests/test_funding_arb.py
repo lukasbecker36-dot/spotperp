@@ -128,3 +128,17 @@ def test_bot_alert_settings(tmp_path, monkeypatch):
     assert "30%/yr" in bot._cmd_alert(["30"])
     assert "OFF" in bot._cmd_alert(["off"])
     assert "$1,000k" in bot._cmd_alert(["vol", "1000000"])
+
+
+def test_unscored_pair_shows_todays_gap_not_a_costs_only_net():
+    r = _row(aster_rate=-0.0002, hl_rate=0.0000125, interval=4.0)    # -0.5bp/h vs +0.125bp/h: long Aster
+    r.aster_hist = None
+    d = r.to_dict()
+    d.update(direction=0, gap_24h_h=None, gap_3d_h=None, why_not="no funding history yet")
+    out = fa.format_pair(d, 5)
+    assert "not scored (no funding history yet)" in out and "long Aster / short HL" in out
+    assert "net over" not in out
+    held = abs(d["gap_now_h"]) * 168 * 1e4 - d["cost_bps"]
+    assert f"{held:+.0f}bp" in out
+    board = fa.format_board([d], 15, 5, 0.25, show_all=True)
+    assert "—" in board.splitlines()[3]

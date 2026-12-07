@@ -41,7 +41,7 @@ FUNDING_SCAN_SECONDS = float(os.environ.get("FUNDING_SCAN_SECONDS", "60"))
 FUNDING_HISTORY_REFRESH_SECONDS = float(os.environ.get("FUNDING_HISTORY_REFRESH_SECONDS", "3600"))
 FUNDING_PAIRS_REFRESH_SECONDS = float(os.environ.get("FUNDING_PAIRS_REFRESH_SECONDS", "21600"))
 # History (24h / 3d / 7d gaps) is fetched only for pairs with at least this 24h volume on BOTH venues.
-FUNDING_HISTORY_MIN_VOLUME_USD = float(os.environ.get("FUNDING_HISTORY_MIN_VOLUME_USD", "100000"))
+FUNDING_HISTORY_MIN_VOLUME_USD = float(os.environ.get("FUNDING_HISTORY_MIN_VOLUME_USD", "10000"))
 # Net edge is the conservative gap (smallest of now / 24h / 3d, only if all three agree) held this long,
 # less the round trip. Backtest 8 Dec 2026 (51 liquid pairs, 30d): holding while the gap lasts made
 # -6..+10%/yr on capital at 15-25bp round trips, carried by a handful of names (ASTER, SOPH, XMR, WLFI).
