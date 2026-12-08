@@ -106,9 +106,10 @@ def _snap(tmp_path, monkeypatch, rows):
                              "n_pairs": len(rows), "history_pairs": len(rows),
                              "settings": {"alerts": True, "min_apr": 0.25, "min_vol": 5e5}}))
     monkeypatch.setattr(config, "FUNDING_SNAPSHOT_FILE", p)
+    monkeypatch.setattr(config, "BASIS_STATS_FILE", tmp_path / "nobasis.json")
 
 
-def test_bot_screen_and_pair(tmp_path, monkeypatch):
+async def test_bot_screen_and_pair(tmp_path, monkeypatch):
     good, none = _row(), _row(aster_hist_rate=-0.0016)
     none.key, none.aster_symbol = "xyz:TSLA", "TSLAUSDT"
     _snap(tmp_path, monkeypatch, [good, none])
@@ -116,9 +117,9 @@ def test_bot_screen_and_pair(tmp_path, monkeypatch):
     board = bot._cmd_screen([])
     assert "XYZ" in board and "S.Ast L.HL" in board and "ALERT" in board and "TSLA" not in board
     assert "xyz:TSLA" in bot._cmd_screen(["all"])
-    assert "short Aster / long HL" in bot._cmd_pair(["xyzusdt"])
-    assert "TSLAUSDT" in bot._cmd_pair(["TSLA"])
-    assert "isn't listed" in bot._cmd_pair(["NOPE"])
+    assert "short Aster / long HL" in (await bot._cmd_pair(["xyzusdt"]))
+    assert "TSLAUSDT" in (await bot._cmd_pair(["TSLA"]))
+    assert "isn't listed" in (await bot._cmd_pair(["NOPE"]))
 
 
 def test_bot_alert_settings(tmp_path, monkeypatch):
@@ -154,3 +155,35 @@ async def test_history_extends_incrementally_and_trims_to_the_window():
     got = await live_monitor.Engine._extend([(100, 0.0), (200, 0.0)], 150, fetch)
     assert calls == [201] and got == [(200, 0.0), (206, 0.1)]
     assert await live_monitor.Engine._extend(None, 150, fetch) == [(155, 0.1)] and calls[-1] == 150
+
+
+def test_basis_series_directions_and_percentiles():
+    import basis
+    q = basis.quad(a_bid=100.0, a_ask=100.1, h_bid=99.9, h_ask=100.0, h_mid=99.95)
+    assert q["aa_hb"] > q["aa_hm"] > q["ab_hm"] > q["ab_ha"] - 1e-9
+    assert basis.legs(-1)["enter_tt"] == "aa_hb" and basis.legs(1)["enter_tt"] == "ab_ha"
+    h = basis.BasisHistory(keep_hours=200)
+    for i in range(100):                              # one sample a minute, aa_hb = 0..99
+        h.add("X", NOW - (99 - i) * 60_000, {"aa_hb": float(i), "aa_hm": 0.0, "ab_ha": 0.0, "ab_hm": 0.0})
+    st = h.stats(NOW)["X"]
+    assert st["aa_hb"]["24h"] == pytest.approx([9.9, 49.5, 89.1], abs=0.01)
+    h.trim(NOW + 200 * 3_600_000 - 50 * 60_000)       # drops samples older than the keep window
+    assert len(h.ts["X"]) == 51                       # samples at or after the cut stay
+
+
+def test_basis_log_round_trip(tmp_path):
+    import basis
+    basis.append_log(tmp_path, NOW - 60_000, [("BTC", 100.0, 100.1, 99.9, 100.0, 99.95)])
+    basis.append_log(tmp_path, NOW, [("BTC", 100.0, 100.2, 99.9, 100.0, 99.95)])
+    h = basis.load_logs(tmp_path, NOW)
+    assert len(h.ts["BTC"]) == 2
+
+
+def test_pair_detail_shows_books_basis_and_funding_table():
+    r = _row(interval=4.0).to_dict()
+    books = {"aster": {"bids": [(100.0, 5.0)], "asks": [(100.02, 5.0)]}, "hl": None}
+    st = {"hours": 30.0, "ab_ha": {"24h": [-3.0, -1.0, 2.5], "7d": None}}
+    out = fa.format_pair(r, 3, books, st)
+    assert "ASTER" in out and "HL: no book" in out and "ask       100.02" in out
+    assert "enter T/T" in out and "-3.0/-1.0/+2.5" in out and "short Aster: enter high, exit low" in out
+    assert "funding %/yr" in out and "gap A-HL" in out and "covers 30h" in out

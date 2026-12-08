@@ -160,7 +160,7 @@ class ControlBot:
         if command == "screen":
             return self._cmd_screen(args)
         if command == "pair":
-            return self._cmd_pair(args)
+            return await self._cmd_pair(args)
         if command == "alert":
             return self._cmd_alert(args)
         if command == "balance":
@@ -196,7 +196,7 @@ class ControlBot:
             out += "\n(24h/3d/7d history still loading — the first pass takes a few minutes)"
         return out
 
-    def _cmd_pair(self, args: list[str]) -> str:
+    async def _cmd_pair(self, args: list[str]) -> str:
         if not args:
             return "usage: /pair SYMBOL (BTC, kPEPE, TSLA, xyz:TSLA or the Aster symbol)"
         snap, age = _snapshot()
@@ -205,7 +205,21 @@ class ControlBot:
         r = find_row(snap["rows"], args[0])
         if r is None:
             return f"{args[0]} isn't listed on both venues (or has no live book on one of them)"
-        return fa.format_pair(r, age)
+        try:
+            bstats = (json.loads(config.BASIS_STATS_FILE.read_text()).get("pairs") or {}).get(r["key"])
+        except (FileNotFoundError, ValueError):
+            bstats = None
+        return fa.format_pair(r, age, await self._books(r), bstats)
+
+    async def _books(self, r: dict) -> dict | None:
+        """Live top-of-book depth on both venues; a venue that fails shows as 'no book'."""
+        session = getattr(self, "_session", None)
+        if session is None:
+            return None
+        a, h = await asyncio.gather(Aster(session).depth(r["aster_symbol"], 10),
+                                    Hyperliquid(session).l2book(r["key"]), return_exceptions=True)
+        return {"aster": None if isinstance(a, BaseException) else a,
+                "hl": None if isinstance(h, BaseException) else h}
 
     def _cmd_alert(self, args: list[str]) -> str:
         if args:

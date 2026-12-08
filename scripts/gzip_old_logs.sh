@@ -13,9 +13,9 @@ OUTPUT_DIR="${1:-${OUTPUT_DIR:-/opt/basis-trade/output}}"
 day="$(date -u +%Y%m%d)"
 
 shopt -s nullglob
-for f in "$OUTPUT_DIR"/basis_log_*.csv "$OUTPUT_DIR"/scam_log_*.csv; do
+for f in "$OUTPUT_DIR"/basis_log_*.csv "$OUTPUT_DIR"/scam_log_*.csv "$OUTPUT_DIR"/arb_book_log_*.csv; do
     case "$(basename "$f")" in
-        "basis_log_${day}.csv"|"scam_log_${day}.csv") continue ;;   # live files, leave them
+        "basis_log_${day}.csv"|"scam_log_${day}.csv"|"arb_book_log_${day}.csv") continue ;;   # live files, leave them
     esac
     gzip -f "$f"
     echo "gzipped $f"

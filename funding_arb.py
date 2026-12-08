@@ -19,6 +19,7 @@ import math
 import time
 from dataclasses import asdict, dataclass, field
 
+import basis
 import config
 
 HOURS_PER_YEAR = 8760.0
@@ -96,6 +97,18 @@ class Row:
     next_aster_ms: int
     alertable: bool = False
     why_not: str = ""
+    # per-venue realised funding per hour (24h / 3d / 7d) and the prices the basis is measured on
+    aster_24h_h: float | None = None
+    aster_3d_h: float | None = None
+    aster_7d_h: float | None = None
+    hl_24h_h: float | None = None
+    hl_3d_h: float | None = None
+    hl_7d_h: float | None = None
+    aster_bid: float = 0.0
+    aster_ask: float = 0.0
+    hl_bid: float = 0.0           # HL impact prices: what a taker order of HL's impact size fills at
+    hl_ask: float = 0.0
+    hl_mid: float = 0.0           # HL touch mid: where an HL maker order rests (conservatively)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -132,15 +145,18 @@ def estimate(now_h: float, g24: float | None, g3d: float | None) -> tuple[int, f
 def build_row(pair: Pair, *, aster_rate: float, aster_interval_h: float, next_aster_ms: int, hl_rate_h: float,
               aster_bid: float, aster_ask: float, hl_bid: float, hl_ask: float, aster_vol: float, hl_vol: float,
               aster_hist: list[tuple[int, float]] | None, hl_hist: list[tuple[int, float]] | None,
-              now_ms: int) -> Row:
+              now_ms: int, hl_mid: float | None = None) -> Row:
     a_h = aster_rate / aster_interval_h
     gap_now = a_h - hl_rate_h
 
+    def venue(hist, hours: float, interval: float) -> float | None:
+        return window_rate(hist, now_ms, hours, interval) if hist else None
+
+    aw = {h: venue(aster_hist, h, aster_interval_h) for h in (24, 72, 168)}
+    hw = {h: venue(hl_hist, h, 1.0) for h in (24, 72, 168)}
+
     def gap(hours: float) -> float | None:
-        if not aster_hist or not hl_hist:
-            return None
-        a = window_rate(aster_hist, now_ms, hours, aster_interval_h)
-        h = window_rate(hl_hist, now_ms, hours, 1.0)
+        a, h = aw[hours], hw[hours]
         return None if a is None or h is None else a - h
 
     g24, g3d, g7d = gap(24), gap(72), gap(168)
@@ -157,7 +173,11 @@ def build_row(pair: Pair, *, aster_rate: float, aster_interval_h: float, next_as
               net_apr=net / 1e4 / config.FUNDING_HOLD_HOURS * HOURS_PER_YEAR if math.isfinite(net) else -math.inf,
               price_gap_bps=(a_mid / h_mid - 1) * 1e4 if a_mid and h_mid else 0.0,
               aster_spread_bps=a_spread, hl_spread_bps=h_spread, aster_vol=aster_vol, hl_vol=hl_vol,
-              aster_interval_h=aster_interval_h, next_aster_ms=next_aster_ms)
+              aster_interval_h=aster_interval_h, next_aster_ms=next_aster_ms,
+              aster_24h_h=aw[24], aster_3d_h=aw[72], aster_7d_h=aw[168],
+              hl_24h_h=hw[24], hl_3d_h=hw[72], hl_7d_h=hw[168],
+              aster_bid=aster_bid, aster_ask=aster_ask, hl_bid=hl_bid, hl_ask=hl_ask,
+              hl_mid=hl_mid if hl_mid else h_mid)
     row.why_not = why_not(row)
     row.alertable = not row.why_not
     return row
@@ -313,17 +333,83 @@ def _net_line(r: dict) -> str:
             f"{held / 1e4 / config.FUNDING_HOLD_HOURS * HOURS_PER_YEAR:+.0%}/yr, {direction_label(way)}\n")
 
 
-def format_pair(r: dict, age_s: float) -> str:
+def _usd(x: float) -> str:
+    return f"${x / 1e6:.1f}M" if x >= 1e6 else f"${x / 1e3:.1f}k" if x >= 1e3 else f"${x:.0f}"
+
+
+def _book_lines(title: str, book: dict | None, levels: int) -> list[str]:
+    if not book or not book.get("bids") or not book.get("asks"):
+        return [f"{title}: no book"]
+    out = [title]
+    for px, q in reversed(book["asks"][:levels]):
+        out.append(f"  ask {px:>12.6g} {_usd(px * q):>8}")
+    out.append("      " + "·" * 12)
+    for px, q in book["bids"][:levels]:
+        out.append(f"  bid {px:>12.6g} {_usd(px * q):>8}")
+    return out
+
+
+def _b(x: float | None) -> str:
+    if x is None:
+        return "-"
+    return f"{x:+.0f}" if abs(x) >= 10 else f"{x:+.1f}"
+
+
+def _basis_lines(r: dict, d: int, bstats: dict | None) -> list[str]:
+    q = basis.quad(r.get("aster_bid", 0), r.get("aster_ask", 0), r.get("hl_bid", 0), r.get("hl_ask", 0),
+                   r.get("hl_mid", 0))
+    if q is None:
+        return ["basis: no prices"]
+    lg = basis.legs(d)
+    want = ("enter low, exit high" if d < 0 else "enter high, exit low")
+    out = [f"basis = Aster/HL - 1, bp ({'long' if d < 0 else 'short'} Aster: {want})",
+           f"{'':<11}{'now':>6}  {'24h p10/50/90':<15}{'7d p10/50/90'}"]
+    for label, k in (("enter T/T", "enter_tt"), ("enter HLmk", "enter_mk"),
+                     ("exit T/T", "exit_tt"), ("exit HLmk", "exit_mk")):
+        s = lg[k]
+        st = (bstats or {}).get(s) or {}
+        rng = ["/".join(_b(x) for x in st[w]) if st.get(w) else "-" for w in ("24h", "7d")]
+        out.append(f"{label:<11}{_b(q[s]):>6}  {rng[0]:<15}{rng[1]}")
+    pnl_tt = d * (q[lg["enter_tt"]] - q[lg["exit_tt"]])
+    pnl_mk = d * (q[lg["enter_mk"]] - q[lg["exit_mk"]])
+    out.append(f"in+out now: T/T {pnl_tt:+.1f}bp, HL maker both ways {pnl_mk:+.1f}bp (before fees)")
+    out.append("T/T = take both (Aster touch, HL impact px). HLmk = rest on HL (at its mid), take Aster.")
+    hours = (bstats or {}).get("hours")
+    if hours is None:
+        out.append("(no basis history yet: it builds from every 60s scan)")
+    elif hours < 168:
+        out.append(f"(basis history covers {hours:.0f}h so far)")
+    return out
+
+
+def format_pair(r: dict, age_s: float, books: dict | None = None, bstats: dict | None = None,
+                levels: int = 5) -> str:
+    """books: {"aster": {...}, "hl": {...}} live depth, or None. bstats: this pair's basis percentiles."""
+    d = r["direction"] or (1 if r["gap_now_h"] >= 0 else -1)
     nxt = time.strftime("%H:%M UTC", time.gmtime(r["next_aster_ms"] / 1000)) if r["next_aster_ms"] else "?"
-    return (f"{r['key']} (HL) / {r['aster_symbol']} (Aster) — {direction_label(r['direction'])} ({age_s:.0f}s old)\n"
-            f"funding now, %/yr: Aster {apr(r['aster_now_h'])} (pays every {r['aster_interval_h']:g}h, next {nxt}), "
-            f"HL {apr(r['hl_now_h'])}\n"
-            f"gap (Aster - HL): now {apr(r['gap_now_h'])}, 24h {apr(r['gap_24h_h'])}, 3d {apr(r['gap_3d_h'])}, "
-            f"7d {apr(r['gap_7d_h'])}\n"
-            f"est. gap used {apr(r['est_gap_h'])} (smallest of now/24h/3d, only if all agree)\n"
-            f"round trip {r['cost_bps']:.1f}bp (taker fees x4 + spreads Aster {r['aster_spread_bps']:.1f}bp, "
-            f"HL {r['hl_spread_bps']:.1f}bp)\n"
-            + _net_line(r)
-            + f"prices: Aster {r['price_gap_bps']:+.1f}bp vs HL · 24h volume Aster ${r['aster_vol'] / 1e6:.2f}M, "
-            f"HL ${r['hl_vol'] / 1e6:.2f}M\n"
-            + (f"alert: {'clears the bar' if r['alertable'] else r['why_not']}"))
+    lines = [f"{r['key']} (HL) / {r['aster_symbol']} (Aster) — {direction_label(r['direction'])} ({age_s:.0f}s old)"]
+    if not r["direction"]:
+        lines.append(f"(basis shown for today's gap: {direction_label(d)})")
+    if books is not None:
+        lines.append("")
+        lines += _book_lines("ASTER", books.get("aster"), levels)
+        lines += _book_lines("HL", books.get("hl"), levels)
+    lines.append("")
+    lines += _basis_lines(r, d, bstats)
+    lines.append("")
+    lines.append(f"{'funding %/yr':<13}{'now':>6}{'24h':>6}{'3d':>6}{'7d':>6}")
+    for name, k in (("Aster", "aster"), ("HL", "hl")):
+        lines.append(f"{name:<13}{apr(r[k + '_now_h']):>6}{apr(r.get(k + '_24h_h')):>6}"
+                     f"{apr(r.get(k + '_3d_h')):>6}{apr(r.get(k + '_7d_h')):>6}")
+    lines.append(f"{'gap A-HL':<13}{apr(r['gap_now_h']):>6}{apr(r['gap_24h_h']):>6}"
+                 f"{apr(r['gap_3d_h']):>6}{apr(r['gap_7d_h']):>6}")
+    lines.append(f"Aster pays every {r['aster_interval_h']:g}h (next {nxt}), HL hourly")
+    lines.append("")
+    fees = r["cost_bps"] - r["aster_spread_bps"] - r["hl_spread_bps"]
+    lines.append(f"est. gap used {apr(r['est_gap_h'])} (smallest of now/24h/3d, only if all agree)")
+    lines.append(f"round trip {r['cost_bps']:.1f}bp: taker fees x4 {fees:.1f} + spreads Aster "
+                 f"{r['aster_spread_bps']:.1f} / HL {r['hl_spread_bps']:.1f}")
+    lines.append(_net_line(r).rstrip())
+    lines.append(f"24h volume Aster {_usd(r['aster_vol'])}, HL {_usd(r['hl_vol'])}")
+    lines.append(f"alert: {'clears the bar' if r['alertable'] else r['why_not']}")
+    return "\n".join(lines)

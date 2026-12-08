@@ -16,6 +16,7 @@ import time
 
 import aiohttp
 
+import basis
 import config
 import funding_arb as fa
 import scam_screen
@@ -26,6 +27,7 @@ from venues import Aster, Hyperliquid, VenueError
 log = logging.getLogger("live_monitor")
 VOLUME_REFRESH_SECONDS = 300
 HISTORY_DAYS = 8
+BASIS_STATS_SECONDS = 600
 HL_HISTORY_PAUSE_S = 3.0          # ~20 HL calls/min from this loop, well inside the per-IP budget
 
 
@@ -51,6 +53,8 @@ class Engine:
         self.aster_hist: dict[str, list[tuple[int, float]]] = {}
         self.hl_hist: dict[str, list[tuple[int, float]]] = {}
         self.rows: list[fa.Row] = []
+        self.basis = basis.BasisHistory()
+        self.basis_stats_ms = 0
         try:
             self.alerts = fa.AlertState.load(json.loads(config.FUNDING_ALERT_STATE_FILE.read_text()))
         except (FileNotFoundError, ValueError):
@@ -58,6 +62,11 @@ class Engine:
 
     async def start(self) -> None:
         log.info("engine up: funding-arb screener (alerts only) + scam screen")
+        try:                                             # the basis history survives restarts via the CSV log
+            self.basis = await asyncio.to_thread(basis.load_logs, config.OUTPUT_DIR, int(time.time() * 1000))
+            log.info("basis history reloaded for %d pairs", len(self.basis.ts))
+        except Exception:
+            log.exception("basis history reload failed; starting empty")
         await asyncio.gather(self._funding_loop(), self._history_loop(), self._scam_loop())
 
     # ── pairs ──
@@ -107,7 +116,7 @@ class Engine:
                 next_aster_ms=pr["next_ms"], hl_rate_h=m["funding"], aster_bid=bk[0], aster_ask=bk[1],
                 hl_bid=m["bid"], hl_ask=m["ask"], aster_vol=self.aster_vol.get(p.aster_symbol, 0.0),
                 hl_vol=m["vol"], aster_hist=self.aster_hist.get(p.aster_symbol),
-                hl_hist=self.hl_hist.get(p.hl_coin), now_ms=now))
+                hl_hist=self.hl_hist.get(p.hl_coin), now_ms=now, hl_mid=m.get("mid")))
         settings = fa.load_settings()
         for r in rows:                                   # judged with the operator's /alert settings
             r.why_not = fa.why_not(r, settings["min_apr"], settings["min_vol"])
@@ -119,12 +128,30 @@ class Engine:
             "history_pairs": len(self.hl_hist), "settings": settings})
         _write_json(config.HEARTBEAT_FILE, {"ts_ms": now, "mode": "alerts only", "pairs": len(self.pairs),
                                             "alertable": sum(r.alertable for r in rows)})
+        try:
+            await self._record_basis(rows, now)
+        except Exception:
+            log.exception("basis record failed")
         if settings["alerts"]:
             msgs = fa.plan_alerts(rows, self.alerts, now, min_apr=settings["min_apr"], min_vol=settings["min_vol"])
             for m in msgs:
                 log.info("alert: %s", m.splitlines()[0])
                 await self.notifier.alert(m)
             _write_json(config.FUNDING_ALERT_STATE_FILE, self.alerts.dump())
+
+    async def _record_basis(self, rows: list[fa.Row], now: int) -> None:
+        logged = []
+        for r in rows:
+            q = basis.quad(r.aster_bid, r.aster_ask, r.hl_bid, r.hl_ask, r.hl_mid)
+            if q:
+                self.basis.add(r.key, now, q)
+                logged.append((r.key, r.aster_bid, r.aster_ask, r.hl_bid, r.hl_ask, r.hl_mid))
+        basis.append_log(config.OUTPUT_DIR, now, logged)
+        if now - self.basis_stats_ms >= BASIS_STATS_SECONDS * 1000:
+            self.basis_stats_ms = now
+            self.basis.trim(now)
+            stats = await asyncio.to_thread(self.basis.stats, now)
+            _write_json(config.BASIS_STATS_FILE, {"ts_ms": now, "pairs": stats})
 
     # ── funding history ──
     async def _history_loop(self) -> None:

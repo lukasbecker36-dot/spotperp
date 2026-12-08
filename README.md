@@ -29,7 +29,7 @@ XMR, WLFI). Hence alerts, not auto-trading.
 
 ## Telegram (`control_bot.py`)
 
-`/screen [n] | all` · `/pair SYMBOL` · `/alert on|off|30|vol 1000000` · `/balance` (the two arb
+`/screen [n] | all` · `/pair SYMBOL` (live books, basis now + 24h/7d p10/50/90 for taker-taker and HL-maker fills, funding by venue now/24h/3d/7d) · `/alert on|off|30|vol 1000000` · `/balance` (the two arb
 sub-accounts) · `/scam` · `/status` · `/log` · `/start` `/stop YES` `/restart` · `/update`
 
 ## Layout

@@ -76,6 +76,12 @@ class Aster:
         rows = await self._pub("/fapi/v1/ticker/24hr")
         return {r["symbol"]: float(r.get("quoteVolume") or 0) for r in rows}
 
+    async def depth(self, symbol: str, limit: int = 10) -> dict:
+        """{"bids": [(px, qty)], "asks": [...]}, best first."""
+        d = await _get_json(self.s, config.ASTER_BASE + "/fapi/v1/depth", params={"symbol": symbol, "limit": limit},
+                            tries=2, timeout=10)
+        return {side: [(float(p), float(q)) for p, q in d.get(side, [])] for side in ("bids", "asks")}
+
     async def funding_history(self, symbol: str, start_ms: int) -> list[tuple[int, float]]:
         out, s = [], start_ms
         for _ in range(10):
@@ -129,8 +135,16 @@ class Hyperliquid:
             out.append({"name": u["name"], "funding": float(c.get("funding") or 0),
                         "mark": float(c.get("markPx") or 0),
                         "bid": float(imp[0] or 0), "ask": float(imp[1] or 0),
+                        "mid": float(c.get("midPx") or 0),
                         "vol": float(c.get("dayNtlVlm") or 0)})
         return out
+
+    async def l2book(self, coin: str) -> dict:
+        """{"bids": [(px, size)], "asks": [...]}, best first (20 levels)."""
+        b = await self.info({"type": "l2Book", "coin": coin}, tries=2)
+        lv = b.get("levels") or [[], []]
+        return {side: [(float(x["px"]), float(x["sz"])) for x in rows]
+                for side, rows in (("bids", lv[0]), ("asks", lv[1]))}
 
     async def funding_history(self, coin: str, start_ms: int) -> list[tuple[int, float]]:
         out, s = [], start_ms
