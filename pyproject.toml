@@ -16,7 +16,7 @@ dev = [
 ]
 
 [tool.setuptools]
-py-modules = [
+py-modules = ["basis", 
     "config", "auth", "venues", "funding_arb", "live_monitor", "control_bot", "notify", "scam_screen",
 ]
 
