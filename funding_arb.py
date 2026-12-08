@@ -400,8 +400,7 @@ def _basis_lines(r: dict, d: int, bstats: dict | None, books: dict | None = None
     kind = r.get("kind", "coin")
     fee_tt = 2 * (taker_fee_aster(kind) + taker_fee_hl(kind)) * 1e4
     fee_mk = 2 * (taker_fee_aster(kind) + maker_fee_hl(kind)) * 1e4
-    est = r.get("est_gap_h") or 0.0
-    gap, which = (est, "est. gap") if est else (r["gap_now_h"], "today's gap")
+    gap, which = r["gap_now_h"], "today's gap"
     out.append(f"time to profit: T/T {time_to_profit(io_tt, fee_tt, gap, d)}, HL maker "
                f"{time_to_profit(io_mk, fee_mk, gap, d)} (at {which} {apr(gap)}/yr; fees {fee_tt:.1f} / "
                f"{fee_mk:.1f}bp)")
