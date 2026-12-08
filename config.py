@@ -37,6 +37,8 @@ ASTER_TAKER_FEE = float(os.environ.get("ASTER_TAKER_FEE", "0.00035"))
 ASTER_TAKER_FEE_STOCK = float(os.environ.get("ASTER_TAKER_FEE_STOCK", "0.00035"))
 HL_TAKER_FEE = float(os.environ.get("HL_TAKER_FEE", "0.00045"))
 HL_TAKER_FEE_STOCK = float(os.environ.get("HL_TAKER_FEE_STOCK", "0.00025"))   # xyz growth mode, conservative
+HL_MAKER_FEE = float(os.environ.get("HL_MAKER_FEE", "0.00015"))                # base tier
+HL_MAKER_FEE_STOCK = float(os.environ.get("HL_MAKER_FEE_STOCK", "0.0001"))
 
 # ── Funding-arb screener ──
 FUNDING_SCAN_SECONDS = float(os.environ.get("FUNDING_SCAN_SECONDS", "60"))

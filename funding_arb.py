@@ -126,6 +126,25 @@ def taker_fee_hl(kind: str) -> float:
     return config.HL_TAKER_FEE_STOCK if kind == "stock" else config.HL_TAKER_FEE
 
 
+def maker_fee_hl(kind: str) -> float:
+    return config.HL_MAKER_FEE_STOCK if kind == "stock" else config.HL_MAKER_FEE
+
+
+def _dur(hours: float) -> str:
+    return f"{hours:.0f}h" if hours < 48 else f"{hours / 24:.1f}d"
+
+
+def time_to_profit(basis_in_out_bps: float, fees_bps: float, gap_h: float, direction: int) -> str:
+    """Hours of funding needed to pay back fees plus any basis lost on the round trip (gap held constant)."""
+    need = fees_bps - basis_in_out_bps
+    earn = gap_h * direction * 1e4                    # bp per hour in the trade's favour
+    if need <= 0:
+        return "now"
+    if earn <= 0:
+        return "never"
+    return _dur(need / earn)
+
+
 def taker_fee_aster(kind: str) -> float:
     return config.ASTER_TAKER_FEE_STOCK if kind == "stock" else config.ASTER_TAKER_FEE
 
@@ -376,8 +395,16 @@ def _basis_lines(r: dict, d: int, bstats: dict | None, books: dict | None = None
             pc = basis.edge_pcts(st.get(w), k, d)
             rng.append("/".join(_b(x) for x in pc) if pc else "-")
         out.append(f"{label:<11}{_b(now[k]):>6}  {rng[0]:<15}{rng[1]}")
-    out.append(f"in+out now: T/T {now['enter_tt'] + now['exit_tt']:+.1f}bp, HL maker both ways "
-               f"{now['enter_mk'] + now['exit_mk']:+.1f}bp (before fees)")
+    io_tt, io_mk = now["enter_tt"] + now["exit_tt"], now["enter_mk"] + now["exit_mk"]
+    out.append(f"in+out now: T/T {io_tt:+.1f}bp, HL maker both ways {io_mk:+.1f}bp (before fees)")
+    kind = r.get("kind", "coin")
+    fee_tt = 2 * (taker_fee_aster(kind) + taker_fee_hl(kind)) * 1e4
+    fee_mk = 2 * (taker_fee_aster(kind) + maker_fee_hl(kind)) * 1e4
+    est = r.get("est_gap_h") or 0.0
+    gap, which = (est, "est. gap") if est else (r["gap_now_h"], "today's gap")
+    out.append(f"time to profit: T/T {time_to_profit(io_tt, fee_tt, gap, d)}, HL maker "
+               f"{time_to_profit(io_mk, fee_mk, gap, d)} (at {which} {apr(gap)}/yr; fees {fee_tt:.1f} / "
+               f"{fee_mk:.1f}bp)")
     out.append("T/T = take both (Aster touch, HL impact px). HLmk = rest on HL, take Aster: now at HL's live "
                + ("best bid/ask" if live else "mid (book unavailable)") + "; history at HL mid (conservative).")
     hours = (bstats or {}).get("hours")

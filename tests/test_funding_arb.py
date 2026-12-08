@@ -201,3 +201,11 @@ def test_edge_sign_is_positive_when_in_your_favour():
     assert basis.edge(5.0, "enter_tt", -1) == -5.0 and basis.edge(5.0, "exit_tt", -1) == 5.0
     assert basis.edge(5.0, "enter_tt", 1) == 5.0 and basis.edge(5.0, "exit_tt", 1) == -5.0
     assert basis.edge_pcts([-3.0, 1.0, 4.0], "enter_tt", -1) == [-4.0, -1.0, 3.0]
+
+
+def test_time_to_profit():
+    # 30bp to win back (16 fees + 14 basis lost), gap 1bp/h in the trade's favour -> 30h
+    assert fa.time_to_profit(-14.0, 16.0, -0.0001, -1) == "30h"
+    assert fa.time_to_profit(-14.0, 16.0, 0.0001, -1) == "never"          # funding runs against the trade
+    assert fa.time_to_profit(20.0, 16.0, 0.0001, 1) == "now"              # basis alone covers the fees
+    assert fa.time_to_profit(0.0, 48.0, 0.00001, 1) == "20.0d"            # 48bp at 0.1bp/h = 480h
