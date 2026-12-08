@@ -53,6 +53,12 @@ class Engine:
         self.aster_hist: dict[str, list[tuple[int, float]]] = {}
         self.hl_hist: dict[str, list[tuple[int, float]]] = {}
         self.rows: list[fa.Row] = []
+        try:                                             # saved history: a restart only fetches what's new
+            saved = json.loads(config.FUNDING_HISTORY_FILE.read_text())
+            self.aster_hist = {k: [tuple(x) for x in v] for k, v in saved.get("aster", {}).items()}
+            self.hl_hist = {k: [tuple(x) for x in v] for k, v in saved.get("hl", {}).items()}
+        except (FileNotFoundError, ValueError, AttributeError):
+            pass
         self.basis = basis.BasisHistory()
         self.basis_stats_ms = 0
         try:
@@ -187,6 +193,7 @@ class Engine:
             except VenueError as e:
                 log.warning("history %s: %s", p.key, e)
                 await asyncio.sleep(30)                  # rate-limited: back off before the next pair
+        _write_json(config.FUNDING_HISTORY_FILE, {"aster": self.aster_hist, "hl": self.hl_hist})
         return n
 
     @staticmethod

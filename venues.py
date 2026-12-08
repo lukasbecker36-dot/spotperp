@@ -141,7 +141,7 @@ class Hyperliquid:
 
     async def l2book(self, coin: str) -> dict:
         """{"bids": [(px, size)], "asks": [...]}, best first (20 levels)."""
-        b = await self.info({"type": "l2Book", "coin": coin}, tries=2)
+        b = await self.info({"type": "l2Book", "coin": coin}, tries=4)
         lv = b.get("levels") or [[], []]
         return {side: [(float(x["px"]), float(x["sz"])) for x in rows]
                 for side, rows in (("bids", lv[0]), ("asks", lv[1]))}

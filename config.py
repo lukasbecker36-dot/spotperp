@@ -15,6 +15,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 OUTPUT_DIR = PROJECT_ROOT / "output"
 MODE_FILE = DATA_DIR / "mode.env"
 SCAM_SNAPSHOT_FILE = DATA_DIR / "scam_snapshot.json"
+FUNDING_HISTORY_FILE = DATA_DIR / "funding_history.json"   # settled prints, so a restart only tops up
 BASIS_STATS_FILE = DATA_DIR / "arb_basis_stats.json"     # /pair: 24h / 7d basis percentiles per pair
 HEARTBEAT_FILE = DATA_DIR / "heartbeat.json"
 FUNDING_SNAPSHOT_FILE = DATA_DIR / "funding_arb_snapshot.json"
