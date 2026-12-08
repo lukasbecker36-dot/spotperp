@@ -18,7 +18,8 @@ import aiohttp
 
 import config
 import funding_arb as fa
-from auth import load_aster_credentials, load_env, load_telegram_credentials
+import positions as pos
+from auth import load_aster_credentials, load_aster_sub_credentials, load_env, load_telegram_credentials
 from venues import Aster, Hyperliquid, VenueError
 
 log = logging.getLogger("control_bot")
@@ -31,6 +32,9 @@ HELP = """Funding arb (Aster <-> Hyperliquid perps) — screener + alerts, never
 /screen all [n] — every pair, including ones whose now/24h/3d gaps disagree
 /pair SYMBOL — one pair in detail (BTC, kPEPE, TSLA, xyz:TSLA, ASTERUSDT)
 /alert — alert settings; /alert on|off; /alert 30 (min net %/yr); /alert vol 1000000 (min 24h volume)
+/pos — open arb positions: each leg's uPnL, funding, fees; total P&L; basis; close-now P&L
+/pos set SYMBOL long|short SIZE ENTRY — enter the Aster leg by hand (until the Aster sub-account has an API wallet)
+/pos clear SYMBOL — drop a hand-entered Aster leg
 /balance — the arb sub-accounts on both venues (HL perp/spot, Aster futures USDT)
 /scam [n] | /scam neg | /scam SYMBOL — scam-candidate screen (insider-squeeze setups; hourly)
 /status — engine heartbeat
@@ -43,6 +47,7 @@ BOT_COMMANDS = [
     {"command": "screen", "description": "Funding gaps HL vs Aster: [n] | all"},
     {"command": "pair", "description": "One pair in detail: SYMBOL"},
     {"command": "alert", "description": "Alert settings: on|off | min %/yr | vol USD"},
+    {"command": "pos", "description": "Open arb positions: P&L, funding, fees, basis | set | clear"},
     {"command": "balance", "description": "Arb sub-account balances on both venues"},
     {"command": "scam", "description": "Scam-candidate screen: [n] | neg | SYMBOL"},
     {"command": "status", "description": "Engine status and heartbeat"},
@@ -163,6 +168,8 @@ class ControlBot:
             return await self._cmd_pair(args)
         if command == "alert":
             return self._cmd_alert(args)
+        if command == "pos":
+            return await self._cmd_pos(args)
         if command == "balance":
             return await self._cmd_balance()
         if command == "scam":
@@ -242,6 +249,97 @@ class ControlBot:
                 f"{s['min_apr']:.0%}/yr over a {config.FUNDING_HOLD_HOURS / 24:.0f}-day hold, with at least "
                 f"${s['min_vol'] / 1e3:,.0f}k 24h volume on both venues, now/24h/3d gaps agreeing, held "
                 f"{config.FUNDING_ALERT_SUSTAIN_SECONDS / 60:.0f} min. One alert per episode; a note when it fades.")
+
+    async def _cmd_pos(self, args: list[str]) -> str:
+        snap, _ = _snapshot()
+        rows = (snap or {}).get("rows") or []
+        if args and args[0].lower() == "set":
+            return self._pos_set(args[1:], rows)
+        if args and args[0].lower() in ("clear", "del"):
+            recs = pos.load_manual()
+            r = find_row(rows, args[1]) if len(args) > 1 else None
+            key = r["key"] if r else (args[1] if len(args) > 1 else "")
+            if recs.pop(key, None) is None:
+                return f"no hand-entered Aster leg for {key or '?'}"
+            pos.save_manual(recs)
+            return f"dropped the hand-entered Aster leg for {key}"
+        session = getattr(self, "_session", None)
+        hl_sub = os.environ.get("HL_SUBACCOUNT_ADDRESS") or config.HL_SUBACCOUNT_ADDRESS
+        if session is None or not hl_sub:
+            return "HL_SUBACCOUNT_ADDRESS not set"
+        hl = Hyperliquid(session)
+        notes = []
+        try:
+            states = [await hl.clearinghouse(hl_sub, dex) for dex in config.HL_DEXES]
+            fills = await hl.user_fills(hl_sub)
+            hl_legs = pos.hl_legs(states, fills)
+        except VenueError as e:
+            hl_legs = {}
+            notes.append(f"HL read failed: {e}")
+        by_sym = {r["aster_symbol"]: r for r in rows}
+        by_key = {r["key"]: r for r in rows}
+        aster_legs: dict[str, pos.Leg] = {}
+        sub_creds = load_aster_sub_credentials()
+        opened = min((l.opened_ms for l in hl_legs.values() if l.opened_ms), default=0)
+        if sub_creds:
+            a = Aster(session, sub_creds)
+            try:
+                for p in await a.position_risk():
+                    r = by_sym.get(p["symbol"])
+                    key = r["key"] if r else p["symbol"]
+                    since = (hl_legs[key].opened_ms if key in hl_legs else opened or int(time.time() * 1000) - 7 * 86_400_000) - 600_000
+                    inc = (await a.income(p["symbol"], "FUNDING_FEE", since)) + (await a.income(p["symbol"], "COMMISSION", since))
+                    aster_legs[key] = pos.aster_leg_live(p, inc)
+            except VenueError as e:
+                notes.append(f"Aster sub-account read failed: {e}")
+        else:
+            recs = pos.load_manual()
+            if recs:
+                notes.append("* Aster leg entered by hand: funding estimated from Aster's funding prints, fees at taker")
+            for key, rec in recs.items():
+                r = by_key.get(key)
+                if key in hl_legs and hl_legs[key].opened_ms:      # legs go on together: use HL's exact open
+                    rec = {**rec, "opened_ms": hl_legs[key].opened_ms}
+                mark = (r["aster_bid"] + r["aster_ask"]) / 2 if r and r.get("aster_bid") else float(rec["entry"])
+                try:
+                    prints = await Aster(session).funding_history(rec["symbol"], int(rec["opened_ms"]))
+                except VenueError:
+                    prints = []
+                aster_legs[key] = pos.aster_leg_manual(rec, mark, prints, (r or {}).get("kind", "coin"))
+        keys = sorted(set(hl_legs) | set(aster_legs))
+        if not keys:
+            return "\n".join(["no open positions on the arb sub-accounts"] + notes)
+        out = []
+        for key in keys:
+            r = by_key.get(key)
+            books = await self._books(r) if r else None
+            out += pos.format_pair(key, aster_legs.get(key), hl_legs.get(key), r, books,
+                                   (r or {}).get("kind", "coin"))
+            out.append("")
+        if not sub_creds and not pos.load_manual():
+            notes.append("Aster legs can't be read yet: the arb sub-account needs its own API wallet "
+                         "(ASTER_SUB_API_KEY / ASTER_SUB_API_SECRET in .env), or enter them with /pos set")
+        return "\n".join(out + notes).strip()
+
+    def _pos_set(self, args: list[str], rows: list[dict]) -> str:
+        usage = "usage: /pos set SYMBOL long|short SIZE ENTRY   e.g. /pos set AERO long 1580 0.3113"
+        if len(args) < 4 or args[1].lower() not in ("long", "short"):
+            return usage
+        r = find_row(rows, args[0])
+        if r is None:
+            return f"{args[0]} isn't a pair listed on both venues"
+        try:
+            size, entry = float(args[2]), float(args[3])
+        except ValueError:
+            return usage
+        size = abs(size) if args[1].lower() == "long" else -abs(size)
+        # opened = the HL leg's open (legs go on together), else now; Aster funding counts from then
+        recs = pos.load_manual()
+        recs[r["key"]] = {"symbol": r["aster_symbol"], "size": size, "entry": entry,
+                          "opened_ms": int(time.time() * 1000)}
+        pos.save_manual(recs)
+        return (f"Aster leg for {r['key']} saved: {args[1].lower()} {abs(size):g} {r['aster_symbol']} @ {entry:g}. "
+                f"Funding counts from the HL leg's open time.")
 
     async def _cmd_balance(self) -> str:
         lines = []

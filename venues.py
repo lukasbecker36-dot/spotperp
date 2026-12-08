@@ -94,6 +94,21 @@ class Aster:
             s = int(rows[-1]["fundingTime"]) + 1
         return out
 
+    async def _signed_get(self, path: str, **params) -> Any:
+        if self.creds is None:
+            raise VenueError("no Aster credentials")
+        q = urllib.parse.urlencode(aster_sign({k: str(v) for k, v in params.items()}, self.creds))
+        return await _get_json(self.s, f"{config.ASTER_BASE}{path}?{q}", tries=1)
+
+    async def position_risk(self) -> list[dict]:
+        """Open positions of the account the signer belongs to (non-zero only)."""
+        rows = await self._signed_get("/fapi/v3/positionRisk")
+        return [r for r in rows if float(r.get("positionAmt") or 0) != 0]
+
+    async def income(self, symbol: str, income_type: str, start_ms: int) -> list[dict]:
+        return await self._signed_get("/fapi/v3/income", symbol=symbol, incomeType=income_type,
+                                      startTime=start_ms, limit=1000)
+
     async def subaccounts(self) -> list[dict]:
         """The main account's sub-account list (with futures balances). Signed with the MAIN account's API
         wallet; Aster ignores `user` for other reads, so a sub-account's own data needs its own API wallet."""
@@ -157,6 +172,12 @@ class Hyperliquid:
                 break
             s = int(rows[-1]["time"]) + 1
         return out
+
+    async def clearinghouse(self, address: str, dex: str = "") -> dict:
+        return await self.info({"type": "clearinghouseState", "user": address, **({"dex": dex} if dex else {})})
+
+    async def user_fills(self, address: str) -> list[dict]:
+        return await self.info({"type": "userFills", "user": address})
 
     async def balances(self, address: str) -> dict[str, float]:
         """Account value per dex (perp margin + uPnL) and spot USDC, for one address (e.g. a sub-account)."""

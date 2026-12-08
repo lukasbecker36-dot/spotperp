@@ -108,6 +108,16 @@ def load_aster_credentials() -> AsterCredentials:
     return AsterCredentials(signer=signer, private_key=key, user=user)
 
 
+def load_aster_sub_credentials() -> AsterCredentials | None:
+    """API wallet created INSIDE the Aster arb sub-account (Aster serves a signer only its own account's
+    data). None until ASTER_SUB_API_KEY / ASTER_SUB_API_SECRET are set."""
+    signer = os.environ.get("ASTER_SUB_API_KEY", "")
+    key = os.environ.get("ASTER_SUB_API_SECRET", "")
+    if not signer or not key:
+        return None
+    return AsterCredentials(signer=signer, private_key=key, user=os.environ.get("ASTER_SUBACCOUNT_ADDRESS", ""))
+
+
 def load_mexc_credentials() -> MexcCredentials:
     api_key = os.environ.get("MEXC_API_KEY", "")
     api_secret = os.environ.get("MEXC_API_SECRET", "")
