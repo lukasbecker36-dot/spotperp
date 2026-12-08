@@ -355,25 +355,31 @@ def _b(x: float | None) -> str:
     return f"{x:+.0f}" if abs(x) >= 10 else f"{x:+.1f}"
 
 
-def _basis_lines(r: dict, d: int, bstats: dict | None) -> list[str]:
+def _basis_lines(r: dict, d: int, bstats: dict | None, books: dict | None = None) -> list[str]:
+    """Basis as EDGE for the trade direction: + = in your favour (you buy cheaper than you sell across the
+    two venues), - = against you. Entering + then exiting + both add up."""
     q = basis.quad(r.get("aster_bid", 0), r.get("aster_ask", 0), r.get("hl_bid", 0), r.get("hl_ask", 0),
                    r.get("hl_mid", 0))
     if q is None:
         return ["basis: no prices"]
     lg = basis.legs(d)
-    want = ("enter low, exit high" if d < 0 else "enter high, exit low")
-    out = [f"basis = Aster/HL - 1, bp ({'long' if d < 0 else 'short'} Aster: {want})",
+    now = {k: basis.edge(q[s], k, d) for k, s in lg.items()}
+    live = basis.live_maker_edges(books, d)
+    now.update(live)
+    out = [f"basis edge, bp: + = in your favour ({direction_label(d)})",
            f"{'':<11}{'now':>6}  {'24h p10/50/90':<15}{'7d p10/50/90'}"]
     for label, k in (("enter T/T", "enter_tt"), ("enter HLmk", "enter_mk"),
                      ("exit T/T", "exit_tt"), ("exit HLmk", "exit_mk")):
-        s = lg[k]
-        st = (bstats or {}).get(s) or {}
-        rng = ["/".join(_b(x) for x in st[w]) if st.get(w) else "-" for w in ("24h", "7d")]
-        out.append(f"{label:<11}{_b(q[s]):>6}  {rng[0]:<15}{rng[1]}")
-    pnl_tt = d * (q[lg["enter_tt"]] - q[lg["exit_tt"]])
-    pnl_mk = d * (q[lg["enter_mk"]] - q[lg["exit_mk"]])
-    out.append(f"in+out now: T/T {pnl_tt:+.1f}bp, HL maker both ways {pnl_mk:+.1f}bp (before fees)")
-    out.append("T/T = take both (Aster touch, HL impact px). HLmk = rest on HL (at its mid), take Aster.")
+        st = (bstats or {}).get(lg[k]) or {}
+        rng = []
+        for w in ("24h", "7d"):
+            pc = basis.edge_pcts(st.get(w), k, d)
+            rng.append("/".join(_b(x) for x in pc) if pc else "-")
+        out.append(f"{label:<11}{_b(now[k]):>6}  {rng[0]:<15}{rng[1]}")
+    out.append(f"in+out now: T/T {now['enter_tt'] + now['exit_tt']:+.1f}bp, HL maker both ways "
+               f"{now['enter_mk'] + now['exit_mk']:+.1f}bp (before fees)")
+    out.append("T/T = take both (Aster touch, HL impact px). HLmk = rest on HL, take Aster: now at HL's live "
+               + ("best bid/ask" if live else "mid (book unavailable)") + "; history at HL mid (conservative).")
     hours = (bstats or {}).get("hours")
     if hours is None:
         out.append("(no basis history yet: it builds from every 60s scan)")
@@ -395,7 +401,7 @@ def format_pair(r: dict, age_s: float, books: dict | None = None, bstats: dict |
         lines += _book_lines("ASTER", books.get("aster"), levels)
         lines += _book_lines("HL", books.get("hl"), levels)
     lines.append("")
-    lines += _basis_lines(r, d, bstats)
+    lines += _basis_lines(r, d, bstats, books)
     lines.append("")
     lines.append(f"{'funding %/yr':<13}{'now':>6}{'24h':>6}{'3d':>6}{'7d':>6}")
     for name, k in (("Aster", "aster"), ("HL", "hl")):

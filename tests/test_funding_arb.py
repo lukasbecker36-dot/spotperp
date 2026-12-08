@@ -185,5 +185,19 @@ def test_pair_detail_shows_books_basis_and_funding_table():
     st = {"hours": 30.0, "ab_ha": {"24h": [-3.0, -1.0, 2.5], "7d": None}}
     out = fa.format_pair(r, 3, books, st)
     assert "ASTER" in out and "HL: no book" in out and "ask       100.02" in out
-    assert "enter T/T" in out and "-3.0/-1.0/+2.5" in out and "short Aster: enter high, exit low" in out
+    # short Aster entry = Aster bid / HL ask: a high basis is good, so the edge keeps the sign
+    assert "enter T/T" in out and "-3.0/-1.0/+2.5" in out and "+ = in your favour" in out
     assert "funding %/yr" in out and "gap A-HL" in out and "covers 30h" in out
+
+
+def test_edge_sign_is_positive_when_in_your_favour():
+    import basis
+    # the user's AERO fill: long Aster, rest-sell HL at 0.31133, take Aster ask 0.3113 -> bought 1bp cheaper
+    books = {"aster": {"bids": [(0.3108, 1)], "asks": [(0.3113, 1)]},
+             "hl": {"bids": [(0.3111, 1)], "asks": [(0.31133, 1)]}}
+    e = basis.live_maker_edges(books, -1)
+    assert e["enter_mk"] == pytest.approx(0.96, abs=0.01)
+    assert e["exit_mk"] == pytest.approx((0.3108 / 0.3111 - 1) * 1e4, abs=0.01) and e["exit_mk"] < 0
+    assert basis.edge(5.0, "enter_tt", -1) == -5.0 and basis.edge(5.0, "exit_tt", -1) == 5.0
+    assert basis.edge(5.0, "enter_tt", 1) == 5.0 and basis.edge(5.0, "exit_tt", 1) == -5.0
+    assert basis.edge_pcts([-3.0, 1.0, 4.0], "enter_tt", -1) == [-4.0, -1.0, 3.0]
