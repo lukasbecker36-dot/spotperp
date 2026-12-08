@@ -161,7 +161,8 @@ class Engine:
 
     # ── funding history ──
     async def _history_loop(self) -> None:
-        await asyncio.sleep(20)                          # the first scan fills volumes + pairs
+        while not (self.hl_mkts and self.aster_vol):     # wait for a scan that filled markets + volumes
+            await asyncio.sleep(10)
         while True:
             t0 = time.time()
             try:
@@ -193,7 +194,8 @@ class Engine:
             except VenueError as e:
                 log.warning("history %s: %s", p.key, e)
                 await asyncio.sleep(30)                  # rate-limited: back off before the next pair
-        _write_json(config.FUNDING_HISTORY_FILE, {"aster": self.aster_hist, "hl": self.hl_hist})
+        if self.hl_hist:
+            _write_json(config.FUNDING_HISTORY_FILE, {"aster": self.aster_hist, "hl": self.hl_hist})
         return n
 
     @staticmethod
