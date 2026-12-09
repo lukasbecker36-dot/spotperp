@@ -251,3 +251,15 @@ def test_orders_shows_working_entry_floor_and_edge_now(tmp_path):
     out = tc.cmd_orders(conn, [row], {"AERO": st})
     # Aster maker: sell at Aster ask 0.3102, buy HL best ask 0.3101: +3.2bp; no Aster-maker history yet
     assert "entry edge now: Astmk +3.2 · T/T -3.2bp" in out and "Astmk - · T/T" in out
+
+
+def test_fills_defaults_to_the_most_recently_traded_position(tmp_path):
+    conn = store.connect(tmp_path / "t.db")
+    kw = dict(aster_symbol="INITUSDT", hl_coin="INIT", kind="coin", direction=1, maker="hl", target_notional=300.0)
+    p8 = store.create(conn, key="INIT", state=store.OPEN, **kw)
+    p9 = store.create(conn, key="XAI", state=store.OPEN, **dict(kw, aster_symbol="XAIUSDT", hl_coin="XAI"))
+    store.record_fill(conn, p9, "aster", "entry", 100.0, 0.0045, 0.0, True, None)
+    store.record_fill(conn, p8, "aster", "entry", -651.0, 0.1533, 0.0, True, None)   # a later add on #8
+    assert tc.cmd_fills(conn, []).startswith(f"#{p8} INIT")
+    store.update(conn, p8, state=store.CLOSED)
+    assert tc.cmd_fills(conn, ["init"]).startswith(f"#{p8} INIT")                  # closed: still found by symbol

@@ -333,11 +333,17 @@ def cmd_orders(conn, rows: list[dict] | None = None, bstats_all: dict | None = N
 
 def cmd_fills(conn, args: list[str]) -> str:
     """/fills ID|SYMBOL — every fill of one position on both venues, in order, then the legs, the hedged-pair
-    entry edge and where the P&L came from. Default: the newest position."""
+    entry edge and where the P&L came from. Default: the position with the most recent fill."""
     if args:
         p = store.find(conn, args[0])
-    else:
-        p = conn.execute("SELECT * FROM positions ORDER BY id DESC LIMIT 1").fetchone()
+        if p is None and not args[0].isdigit():         # a closed position: the newest one for that symbol
+            u = args[0].upper()
+            p = conn.execute("SELECT * FROM positions WHERE UPPER(key)=? OR aster_symbol=? OR aster_symbol=? "
+                             "ORDER BY id DESC LIMIT 1", (u, u, u + "USDT")).fetchone()
+    else:                                               # the position traded most recently (adds included)
+        p = conn.execute("SELECT p.* FROM positions p JOIN fills f ON f.position_id=p.id "
+                         "ORDER BY f.id DESC LIMIT 1").fetchone() \
+            or conn.execute("SELECT * FROM positions ORDER BY id DESC LIMIT 1").fetchone()
     if p is None:
         return f"no position {args[0] if args else ''} (/orders, /trades)".replace("  ", " ")
     fills = conn.execute("SELECT * FROM fills WHERE position_id=? ORDER BY id", (p["id"],)).fetchall()
