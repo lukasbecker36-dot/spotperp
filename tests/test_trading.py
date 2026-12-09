@@ -144,3 +144,19 @@ def test_orders_shows_exit_target_edge_now_and_its_24h_range(tmp_path):
     store.update(conn, pid, state=store.OPEN, exit_mode=None, exit_target_bps=None, auto_exit=1)
     out = tc.cmd_orders(conn, [row], {"AERO": st})
     assert "no exit target set — the exit alert and /auto watch for the HLmk exit edge at its 24h p90 (+4.0bp)" in out
+
+
+def test_fills_lists_every_fill_legs_and_edges(tmp_path):
+    conn = store.connect(tmp_path / "t.db")
+    pid = store.create(conn, key="INIT", aster_symbol="INITUSDT", hl_coin="INIT", kind="coin", direction=1,
+                       maker="aster", state=store.OPEN, target_notional=500.0, entry_edge_bps=-3.1)
+    store.record_fill(conn, pid, "aster", "entry", -636.0, 0.1568, 0.01, True, "a1")
+    store.record_fill(conn, pid, "hl", "entry", 97.0, 0.1567, 0.007, False, "h1")
+    store.record_fill(conn, pid, "aster", "unwind", 539.0, 0.1570, 0.03, False, "a2")
+    out = tc.cmd_fills(conn, ["INIT"])
+    assert "#1 INIT S.Ast/L.HL OPEN · maker aster · 3 fills" in out
+    assert "aster unwind" in out and "+539" in out and " tk " in out
+    assert "hedge: legs match" in out
+    assert "incl. clips later unwound: 539" in out and "recorded entry edge -3.1bp" in out
+    assert "realised price" in out
+    assert tc.cmd_fills(conn, []).startswith("#1 INIT")              # newest by default

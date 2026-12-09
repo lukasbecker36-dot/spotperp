@@ -53,6 +53,7 @@ BOT_COMMANDS = [
     {"command": "exit", "description": "Close: ID|SYMBOL now|passive [target] [qty] | cancel"},
     {"command": "cancel", "description": "Stop a working entry/exit: ID|SYMBOL"},
     {"command": "orders", "description": "Positions, exit target vs exit edge now + 24h range"},
+    {"command": "fills", "description": "One position's fills, legs and P&L: [ID|SYMBOL]"},
     {"command": "trades", "description": "Closed arbs and P&L"},
     {"command": "adopt", "description": "Manage a pair already open: SYMBOL"},
     {"command": "stops", "description": "Protective stops: ID|SYMBOL on|off"},
@@ -202,6 +203,8 @@ class ControlBot:
             return tc.cmd_orders(self._tconn(), (snap or {}).get("rows") or [], _basis_stats())
         if command == "trades":
             return tc.cmd_trades(self._tconn(), args)
+        if command == "fills":
+            return tc.cmd_fills(self._tconn(), args)
         if command == "balance":
             return await self._cmd_balance()
         if command == "scam":

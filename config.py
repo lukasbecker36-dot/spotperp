@@ -56,6 +56,9 @@ ENTRY_DEFAULT_MIN_EDGE_BPS = _f("ENTRY_DEFAULT_MIN_EDGE_BPS", 0)   # basis edge 
 ENTRY_TIMEOUT_MINUTES = _f("ENTRY_TIMEOUT_MINUTES", 60)
 ENTRY_MAX_CLIP_USD = _f("ENTRY_MAX_CLIP_USD", 100)         # largest resting maker clip
 ENTRY_HEDGE_SLIP_BPS = _f("ENTRY_HEDGE_SLIP_BPS", 10)      # hedge may land this far below the floor
+# An entry keeps working until its notional is HEDGED (unwound clips don't count), but stops once the clips
+# it has had to unwind add up to this multiple of the target: the maker side is being picked off.
+ENTRY_MAX_UNWIND_MULT = _f("ENTRY_MAX_UNWIND_MULT", 1.0)
 MAX_HEDGE_SLIP_BPS = _f("MAX_HEDGE_SLIP_BPS", 50)          # never cap a hedge further than this past the touch
 MIN_HEDGE_NOTIONAL_USD = _f("MIN_HEDGE_NOTIONAL_USD", 11)  # HL rejects orders under $10: batch small fills
 UNWIND_SLIP_BPS = _f("UNWIND_SLIP_BPS", 50)

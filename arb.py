@@ -140,6 +140,7 @@ class Executor:
             return
         remaining = am.floor_qty((add_notional if adding else p["target_notional"]) / ((mb.bid + mb.ask) / 2), step)
         deadline = time.monotonic() + (p["timeout_min"] or config.ENTRY_TIMEOUT_MINUTES) * 60
+        target_qty = remaining
         order: OrderState | None = None
         order_px = order_qty = seen = 0.0
         last_reprice = 0.0
@@ -147,6 +148,11 @@ class Executor:
         maker_px = 0.0                         # price of the maker fills awaiting a hedge
         aborted, why = False, ""
         mt = self.v.t(m)
+        # This run's HEDGED pairs, priced clip by clip (maker fill vs its own hedge), and the clips it had to
+        # unwind. The entry edge comes from these: the legs' averages also carry unwound clips' prices
+        # (a reduction leaves an average unchanged), which can show a negative edge though every hedged pair
+        # cleared the cap (INIT #8: -3.1bp reported).
+        run = {"q": 0.0, "a_val": 0.0, "h_val": 0.0, "unwound": 0.0, "unwind_cost": 0.0}
 
         def absorb(st: OrderState) -> None:
             nonlocal seen, remaining, unhedged, maker_px
@@ -161,7 +167,7 @@ class Executor:
             self._fill(p, m, "entry", m_side, delta, px, True, st.order_id)
 
         async def hedge(force: bool = False) -> None:
-            nonlocal unhedged, aborted, why
+            nonlocal unhedged, aborted, why, remaining
             if unhedged < step:
                 return
             tb = await self.v.book(p, t)
@@ -184,7 +190,13 @@ class Executor:
                 log.warning("hedge rejected: %s", e)
                 aborted, why = True, f"{t} rejected the hedge ({e})"
             hedged = min(st.filled, q)
-            self._fill(p, t, "entry", t_side, hedged, st.avg_price or cap, False, st.order_id)
+            hedge_px = st.avg_price or cap
+            self._fill(p, t, "entry", t_side, hedged, hedge_px, False, st.order_id)
+            if hedged > 0:
+                a_px, h_px = (maker_px, hedge_px) if m == "aster" else (hedge_px, maker_px)
+                run["q"] += hedged
+                run["a_val"] += hedged * a_px
+                run["h_val"] += hedged * h_px
             naked = am.floor_qty(unhedged - hedged, step)
             unhedged = 0.0
             if naked >= step:
@@ -193,11 +205,23 @@ class Executor:
                 reason = why if st.status == "rejected" else "within the floor"
                 await self.say(f"⚠️ arb #{pid} {p['key']}: hedged {hedged:g} of {q:g} on {t} ({reason}); "
                                f"unwinding {naked:g} on {m}")
-                await self._unwind(p, m, m_side, naked)
+                undone, cost = await self._unwind(p, m, m_side, naked, maker_px)
+                run["unwound"] += undone
+                run["unwind_cost"] += cost
+                # Only hedged coins count towards the target: give the unwound ones back (INIT #8 stopped
+                # at ~$327 of a $500 entry). Too much unwinding means the maker side is being picked off.
+                remaining = round(remaining + undone, 12)
+                if not aborted and run["unwound"] >= target_qty * config.ENTRY_MAX_UNWIND_MULT:
+                    aborted = True
+                    why = (f"unwound {run['unwound']:g} (≥ {config.ENTRY_MAX_UNWIND_MULT:g}x the target): "
+                           f"{m} fills keep arriving as the basis moves away")
 
         try:
             while True:
-                done = remaining < step or remaining * (mb.bid or 1) < min_usd * 0.5
+                # Done once what's left can't make an order the venue accepts: a remainder between half the
+                # minimum and the minimum (likelier now that unwound coins are given back) would otherwise
+                # wait out the timeout with nothing to place.
+                done = remaining < step or remaining * (mb.bid or 1) < min_usd
                 if pid in self.cancel_req or time.monotonic() > deadline or done or aborted:
                     if order is not None:
                         absorb(await mt.cancel(m_sym, order.order_id))
@@ -247,21 +271,28 @@ class Executor:
                 await asyncio.sleep(config.POLL_SECONDS)
         except asyncio.CancelledError:
             raise                                       # shutdown: recovery cancels resting orders on restart
-        await self._finish_entry(pid, why, start_fill)
+        await self._finish_entry(pid, why, start_fill, run)
 
-    async def _unwind(self, p, venue: str, opened_side: str, qty: float) -> None:
+    async def _unwind(self, p, venue: str, opened_side: str, qty: float,
+                      opened_px: float = 0.0) -> tuple[float, float]:
+        """Buy/sell back `qty` opened at `opened_px`. Returns (qty undone, cost in $: price lost on the round
+        trip plus the taker fee; the maker fee is already in the opening fill)."""
         close_side = "SELL" if opened_side == "BUY" else "BUY"
         b = await self.v.book(p, venue)
         cap = am.slip_px(b.touch(close_side), close_side, config.UNWIND_SLIP_BPS) if b else 0
         try:
             st = await self.v.t(venue).taker(Venues.sym(p, venue), close_side, qty, cap, reduce_only=True)
-            self._fill(p, venue, "unwind", close_side, st.filled, st.avg_price or cap, False, st.order_id)
+            px = st.avg_price or cap
+            self._fill(p, venue, "unwind", close_side, st.filled, px, False, st.order_id)
             if st.filled < qty * 0.999:
                 await self.say(f"🚨 arb #{p['id']} {p['key']}: unwind on {venue} filled {st.filled:g} of {qty:g}: "
                                f"{qty - st.filled:g} is NAKED. Close it by hand or /exit {p['id']} now.")
+            lost = ((px - opened_px) if opened_side == "SELL" else (opened_px - px)) * st.filled if opened_px else 0.0
+            return st.filled, lost + st.filled * px * am.fee_rate(venue, False, p["kind"])
         except TradeError as e:
             await self.say(f"🚨 arb #{p['id']} {p['key']}: unwind on {venue} FAILED ({e}): {qty:g} is NAKED. "
                            f"Close it by hand or /exit {p['id']} now.")
+            return 0.0, 0.0
 
     def _run_legs(self, pid: int, after_fill_id: int) -> dict[str, store.Leg]:
         """Legs built from this run's fills only (an add), for its own fill prices and edge."""
@@ -271,40 +302,68 @@ class Executor:
             out[f["venue"]].apply(f["qty"], f["price"], f["fee"])
         return out
 
-    async def _finish_entry(self, pid: int, why: str, add_after_fill: int | None = None) -> None:
+    @staticmethod
+    def _run_summary(run: dict | None, d: int) -> tuple[float | None, float, float, float]:
+        """(edge of this run's hedged pairs, hedged qty, Aster VWAP, HL VWAP) — edge None if nothing hedged."""
+        if not run or run["q"] <= 0:
+            return None, 0.0, 0.0, 0.0
+        a, h = run["a_val"] / run["q"], run["h_val"] / run["q"]
+        return am.edge_bps(a, h, d, "enter"), run["q"], a, h
+
+    @staticmethod
+    def _unwind_note(run: dict | None) -> str:
+        if not run or run["unwound"] <= 0:
+            return ""
+        return f"; unwound {run['unwound']:g} (cost ${run['unwind_cost']:.2f})"
+
+    async def _finish_entry(self, pid: int, why: str, add_after_fill: int | None = None,
+                            run: dict | None = None) -> None:
         p = store.get(self.conn, pid)
         lg = store.legs(self.conn, pid)
         a, h = lg["aster"], lg["hl"]
+        run_edge, run_q, run_a, run_h = self._run_summary(run, p["direction"])
         if add_after_fill is not None:
-            # An add: the position stays OPEN whatever this run did. Report the add's own fills and edge,
-            # and the blend the position now carries.
-            run = self._run_legs(pid, add_after_fill)
-            ra, rh = run["aster"], run["hl"]
-            blended = am.edge_bps(a.avg, h.avg, p["direction"], "enter") if a.qty and h.qty else p["entry_edge_bps"]
+            # An add: the position stays OPEN whatever this run did. Report the add's own hedged pairs and
+            # the blended entry edge, weighted by what each part hedged.
+            legs_run = self._run_legs(pid, add_after_fill)
+            ra, rh = legs_run["aster"], legs_run["hl"]
+            prev_q = max(0.0, abs(a.qty) - run_q)
+            prev_edge = p["entry_edge_bps"]
+            if run_edge is None:
+                blended = prev_edge
+            elif prev_edge is None or prev_q <= 0:
+                blended = run_edge
+            else:
+                blended = (prev_edge * prev_q + run_edge * run_q) / (prev_q + run_q)
             store.update(self.conn, pid, state=store.OPEN, entry_edge_bps=blended,
                          target_notional=abs(a.qty) * a.avg if a.qty else p["target_notional"])
             gap = "" if abs(abs(a.qty) - abs(h.qty)) < self.v.step(p) else \
                 f"\n⚠️ legs differ: Aster {a.qty:+g} vs HL {h.qty:+g}"
-            if ra.qty and rh.qty:
-                run_edge = am.edge_bps(ra.avg, rh.avg, p["direction"], "enter")
-                await self.say(f"➕ arb #{pid} {p['key']} add done ({why}): +{abs(ra.qty):g} @ Aster {ra.avg:g} / "
-                               f"HL {rh.avg:g}, this add's edge {run_edge:+.1f}bp; position now {abs(a.qty):g} "
+            if run_edge is not None:
+                await self.say(f"➕ arb #{pid} {p['key']} add done ({why}): +{run_q:g} hedged @ Aster {run_a:g} / "
+                               f"HL {run_h:g}, this add's edge {run_edge:+.1f}bp; position now {abs(a.qty):g} "
                                f"(~${abs(a.qty) * a.avg:,.0f} a leg), blended entry edge {blended:+.1f}bp, "
-                               f"add fees ${ra.fees + rh.fees:.2f}{gap}")
+                               f"add fees ${ra.fees + rh.fees:.2f}{self._unwind_note(run)}{gap}")
             else:
-                cost = ra.realized + rh.realized - ra.fees - rh.fees
-                tail = f"; unwind cost ${cost:+.2f}" if (ra.fees or rh.fees) else ""
-                await self.say(f"arb #{pid} {p['key']}: add ended with nothing added ({why}){tail}; position "
-                               f"unchanged at {abs(a.qty):g}{gap}")
+                await self.say(f"arb #{pid} {p['key']}: add ended with nothing added ({why})"
+                               f"{self._unwind_note(run)}; position unchanged at {abs(a.qty):g}{gap}")
             return
         if a.qty and h.qty:
-            edge = am.edge_bps(a.avg, h.avg, p["direction"], "enter")
+            # Edge of the pairs actually hedged (falls back to the legs if no run record, e.g. old callers).
+            edge = run_edge if run_edge is not None else am.edge_bps(a.avg, h.avg, p["direction"], "enter")
+            px_a, px_h = (run_a, run_h) if run_edge is not None else (a.avg, h.avg)
             store.update(self.conn, pid, state=store.OPEN, entry_edge_bps=edge, opened_ms=p["opened_ms"] or store.now_ms(),
                          target_notional=abs(a.qty) * a.avg)
             gap = "" if abs(abs(a.qty) - abs(h.qty)) < self.v.step(p) else \
                 f"\n⚠️ legs differ: Aster {a.qty:+g} vs HL {h.qty:+g}"
-            await self.say(f"✅ arb #{pid} {p['key']} OPEN ({why}): {abs(a.qty):g} @ Aster {a.avg:g} / HL {h.avg:g}, "
-                           f"entry edge {edge:+.1f}bp, fees ${a.fees + h.fees:.2f}{gap}")
+            # The two should agree; a difference means a fill was booked at a price other than the one the
+            # hedge was sized against — worth seeing (INIT #8 reported -3.1bp against a +5bp hedge cap).
+            legs_edge = am.edge_bps(a.avg, h.avg, p["direction"], "enter")
+            check = (f"\n⚠️ the legs' averages say {legs_edge:+.1f}bp: /fills {pid}"
+                     if run_edge is not None and abs(legs_edge - run_edge) > 1.0 else "")
+            await self.say(f"✅ arb #{pid} {p['key']} OPEN ({why}): {abs(a.qty):g} (~${abs(a.qty) * a.avg:,.0f} a leg) "
+                           f"@ Aster {px_a:g} / HL {px_h:g}, entry edge {edge:+.1f}bp (hedged pairs), fees "
+                           f"${a.fees + h.fees:.2f}{self._unwind_note(run)}{gap}{check}")
         elif a.fees or h.fees:
             realized = a.realized + h.realized - a.fees - h.fees
             store.update(self.conn, pid, state=store.CANCELLED, realized_usd=realized, closed_ms=store.now_ms(),

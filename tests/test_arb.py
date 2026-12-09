@@ -297,3 +297,57 @@ async def test_add_that_fills_nothing_leaves_the_position_open(env, monkeypatch)
     assert store.get(conn, pid)["state"] == store.OPEN
     assert store.legs(conn, pid)["aster"].qty == pytest.approx(before)
     assert "nothing added" in note.msgs[-1]
+
+
+async def test_unwound_clips_dont_count_towards_the_target(env):
+    """INIT #8: two clips mostly unwound, yet the entry declared itself filled at ~$327 of $500 — the
+    unwound coins had been counted. Only hedged coins count now."""
+    conn, ex, a, h, books, note = env
+    ratios = iter([0.1])                       # the first hedge mostly misses, the rest fill
+
+    async def taker(sym, side, qty, cap, reduce_only=False, _orig=a.taker):
+        a.taker_ratio = next(ratios, 1.0) if not reduce_only else 1.0
+        return await _orig(sym, side, qty, cap, reduce_only)
+    a.taker = taker
+    pid = _new(conn, notional=300.0)                                     # 3.0 coins at ~100
+    await ex.run_entry(pid)
+    lg = store.legs(conn, pid)
+    assert abs(lg["aster"].qty) == pytest.approx(abs(lg["hl"].qty), abs=0.011)
+    assert abs(lg["aster"].qty) >= 2.9                                    # ~the full target hedged
+    assert "unwound" in note.msgs[-1] and "cost $" in note.msgs[-1]
+
+
+async def test_entry_stops_when_unwinding_keeps_eating_the_target(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    monkeypatch.setattr(config, "ENTRY_MAX_UNWIND_MULT", 0.5)
+    a.taker_ratio = 0.5                                                   # every hedge half misses
+    pid = _new(conn, notional=200.0)
+    await ex.run_entry(pid)
+    assert "keep arriving as the basis moves away" in note.msgs[-1]
+    lg = store.legs(conn, pid)
+    assert abs(lg["aster"].qty) == pytest.approx(abs(lg["hl"].qty), abs=0.011)
+
+
+async def test_entry_edge_is_from_hedged_pairs(env):
+    """The entry edge is the hedged pairs' own (each maker fill against its hedge); a partly unwound first
+    clip and a 1% move between clips don't change it — and it agrees with the legs' averages."""
+    conn, ex, a, h, books, note = env
+    calls = {"n": 0}
+
+    async def taker(sym, side, qty, cap, reduce_only=False, _orig=a.taker):
+        if reduce_only:
+            return await _orig(sym, side, qty, cap, reduce_only)
+        calls["n"] += 1
+        a.taker_ratio = 0.1 if calls["n"] == 1 else 1.0
+        if calls["n"] == 2:                    # the market moves up 1% after the first clip
+            books.set("hl", "XYZ", 101.0, 101.02)
+            books.set("aster", "XYZUSDT", 100.98, 101.0)
+        return await _orig(sym, side, qty, cap, reduce_only)
+    a.taker = taker
+    pid = _new(conn, notional=300.0)
+    await ex.run_entry(pid)
+    p, lg = store.get(conn, pid), store.legs(conn, pid)
+    legs_edge = am.edge_bps(lg["aster"].avg, lg["hl"].avg, p["direction"], "enter")
+    assert p["entry_edge_bps"] == pytest.approx(2.0, abs=0.1)            # what each hedged pair locked in
+    assert legs_edge == pytest.approx(p["entry_edge_bps"], abs=0.2)      # the two agree
+    assert "entry edge +2.0bp (hedged pairs)" in note.msgs[-1] and "averages say" not in note.msgs[-1]

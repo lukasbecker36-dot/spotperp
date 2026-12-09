@@ -11,6 +11,7 @@ import asyncio
 import json
 import time
 
+import arbmath as am
 import basis
 import config
 import store
@@ -23,7 +24,7 @@ TRADE_HELP = """— trading (live, the two arb sub-accounts) —
 /adopt SYMBOL [maker=hl|aster] — manage a pair already open on the sub-accounts
 /stops ID|SYMBOL on|off — protective stops {stop:g}% short of liquidation on both legs (on by default)
 /auto ID|SYMBOL [off] — one-shot passive exit when the exit-opportunity alert fires
-/orders — managed positions and working entries/exits · /trades [n] — closed arbs
+/orders — managed positions and working entries/exits · /trades [n] — closed arbs · /fills [ID|SYMBOL] — one position's fills
 /flatten YES — close everything now (taker)"""
 
 
@@ -259,6 +260,52 @@ def cmd_orders(conn, rows: list[dict] | None = None, bstats_all: dict | None = N
             out += exit_view(p, snap_rows.get(p["key"]), (bstats_all or {}).get(p["key"]))
     out.append("edges in bp, + = in your favour (the units /exit passive's target uses). T/T = taker both ways; "
                "HLmk = rest on HL, take Aster (at HL mid: conservative). Entry + exit edge = the basis P&L.")
+    return "\n".join(out)
+
+
+def cmd_fills(conn, args: list[str]) -> str:
+    """/fills ID|SYMBOL — every fill of one position on both venues, in order, then the legs, the hedged-pair
+    entry edge and where the P&L came from. Default: the newest position."""
+    if args:
+        p = store.find(conn, args[0])
+    else:
+        p = conn.execute("SELECT * FROM positions ORDER BY id DESC LIMIT 1").fetchone()
+    if p is None:
+        return f"no position {args[0] if args else ''} (/orders, /trades)".replace("  ", " ")
+    fills = conn.execute("SELECT * FROM fills WHERE position_id=? ORDER BY id", (p["id"],)).fetchall()
+    d = "S.Ast/L.HL" if p["direction"] > 0 else "L.Ast/S.HL"
+    out = [f"#{p['id']} {p['key']} {d} {p['state']} · maker {p['maker']} · {len(fills)} fills"]
+    for f in fills:
+        t = time.strftime("%d %H:%M:%S", time.gmtime(f["ts"] / 1000))
+        mk = "mk" if f["maker"] else "tk"
+        out.append(f"{t} {f['venue']:<5} {f['phase']:<6} {f['qty']:>+12g} @ {f['price']:<10g} {mk} fee {f['fee']:.4f}")
+    lg = store.legs(conn, p["id"])
+    out.append("")
+    for v in ("aster", "hl"):
+        L = lg[v]
+        out.append(f"{v:<5} open {L.qty:+g} @ {L.avg:g} · realised {L.realized:+.2f} · fees {L.fees:.2f}")
+    # Pair each venue's entry fills in order: the edge each hedged clip actually locked in.
+    ent = {v: [(f["qty"], f["price"]) for f in fills if f["venue"] == v and f["phase"] == "entry"] for v in ("aster", "hl")}
+    qa = sum(abs(q) for q, _ in ent["aster"])
+    qh = sum(abs(q) for q, _ in ent["hl"])
+    unw = sum(abs(f["qty"]) for f in fills if f["phase"] == "unwind")
+    if qa and qh:
+        va = sum(abs(q) * px for q, px in ent["aster"]) / qa
+        vh = sum(abs(q) * px for q, px in ent["hl"]) / qh
+        out.append(f"entry fills: Aster {qa:g} @ {va:g}, HL {qh:g} @ {vh:g} → "
+                   f"{am.edge_bps(va, vh, p['direction'], 'enter'):+.1f}bp over all entry fills "
+                   f"(incl. clips later unwound: {unw:g})")
+    if p["entry_edge_bps"] is not None:
+        out.append(f"recorded entry edge {p['entry_edge_bps']:+.1f}bp")
+    bal = lg["aster"].qty + lg["hl"].qty
+    out.append("hedge: legs match" if abs(bal) < 1e-9 else f"hedge: ⚠️ legs differ by {bal:+g}")
+    price = lg["aster"].realized + lg["hl"].realized
+    fees = lg["aster"].fees + lg["hl"].fees
+    tail = (f"P&L ${p['realized_usd']:+.2f} (price {price:+.2f}, funding {p['funding_usd'] or 0:+.2f}, fees {-fees:+.2f})"
+            if p["realized_usd"] is not None else
+            f"so far: realised price {price:+.2f} (unwinds and partial closes), fees {-fees:+.2f}; "
+            f"open legs and funding: /pos")
+    out.append(tail)
     return "\n".join(out)
 
 
