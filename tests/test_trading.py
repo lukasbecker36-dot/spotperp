@@ -1,0 +1,50 @@
+"""Venue rounding rules and the bot's /enter parsing (queued command contents)."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+import config
+import store
+import trade_cmds as tc
+from control_bot import find_row
+from trading import hl_price, hl_size, round_step
+
+
+def test_hl_price_rules():
+    assert hl_price(0.3115583, 0, up=False) == "0.31155"        # 5 significant figures
+    assert hl_price(0.3115583, 0, up=True) == "0.31156"
+    assert hl_price(123456.7, 5, up=False) == "123456"          # integers always allowed
+    assert hl_price(45.678912, 2, up=False) == "45.678"         # 5 sig figs (and <= 4 decimals for szDec 2)
+    assert hl_price(1.234567, 4, up=False) == "1.23"            # max 6 - szDecimals = 2 decimals
+    assert hl_price(100.0, 2, up=False) == "100"                # canonical wire form, no trailing zeros
+    assert hl_size(1580.7, 0) == "1580" and hl_size(0.123456, 3) == "0.123"
+
+
+def test_round_step():
+    assert round_step(0.31157, 0.0001) == pytest.approx(0.3115)
+    assert round_step(0.31151, 0.0001, up=True) == pytest.approx(0.3116)
+    assert round_step(1580.79, 0.1) == pytest.approx(1580.7)
+
+
+ROW = {"key": "AERO", "aster_symbol": "AEROUSDT", "kind": "coin", "direction": 0, "gap_now_h": -0.00005,
+       "aster_vol": 10_000.0, "hl_vol": 1_000_000.0, "aster_bid": 0.31, "aster_ask": 0.3102}
+
+
+async def test_enter_queues_with_defaults(tmp_path, monkeypatch):
+    conn = store.connect(tmp_path / "t.db")
+    monkeypatch.setattr(tc, "_queue_and_wait", _fake_queue)
+    out = await tc.cmd_enter(conn, ["aero", "300", "-2", "lev=2"], find_row, [ROW])
+    a = json.loads(out.split(" ", 1)[0].rstrip(":"))
+    assert a["direction"] == -1                      # today's gap negative -> long Aster / short HL
+    assert a["maker"] == "aster"                     # rest on the thinner book
+    assert a["min_edge"] == -2.0 and a["leverage"] == 2 and a["notional"] == 300.0
+    out = await tc.cmd_enter(conn, ["AERO", "300", "maker=hl", "short"], find_row, [ROW])
+    a = json.loads(out.split(" ", 1)[0].rstrip(":"))
+    assert a["maker"] == "hl" and a["direction"] == 1 and a["min_edge"] is None
+    assert "cap" in await tc.cmd_enter(conn, ["AERO", str(config.MAX_POSITION_USD + 1)], find_row, [ROW])
+
+
+async def _fake_queue(conn, cmd, wait_s=6.0, **args):
+    return json.dumps(args).replace(" ", "")

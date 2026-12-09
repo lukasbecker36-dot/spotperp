@@ -40,6 +40,34 @@ HL_TAKER_FEE = float(os.environ.get("HL_TAKER_FEE", "0.00045"))
 HL_TAKER_FEE_STOCK = float(os.environ.get("HL_TAKER_FEE_STOCK", "0.00025"))   # xyz growth mode, conservative
 HL_MAKER_FEE = float(os.environ.get("HL_MAKER_FEE", "0.00015"))                # base tier
 HL_MAKER_FEE_STOCK = float(os.environ.get("HL_MAKER_FEE_STOCK", "0.0001"))
+ASTER_MAKER_FEE = float(os.environ.get("ASTER_MAKER_FEE", "0.0001"))
+
+
+def _f(name: str, default: float) -> float:
+    return float(os.environ.get(name, str(default)))
+
+
+# ── Trader (trader.py: live perp-perp execution on the two arb sub-accounts) ──
+TRADE_DB_FILE = DATA_DIR / "arb_trades.db"
+TRADER_HEARTBEAT_FILE = DATA_DIR / "trader_heartbeat.json"
+TRADING_ENABLED = os.environ.get("TRADING_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off", "")
+MAX_POSITION_USD = _f("MAX_POSITION_USD", 2000)            # per-leg notional cap for one /enter
+ENTRY_DEFAULT_MIN_EDGE_BPS = _f("ENTRY_DEFAULT_MIN_EDGE_BPS", 0)   # basis edge floor when /enter gives none
+ENTRY_TIMEOUT_MINUTES = _f("ENTRY_TIMEOUT_MINUTES", 60)
+ENTRY_MAX_CLIP_USD = _f("ENTRY_MAX_CLIP_USD", 100)         # largest resting maker clip
+ENTRY_HEDGE_SLIP_BPS = _f("ENTRY_HEDGE_SLIP_BPS", 10)      # hedge may land this far below the floor
+MAX_HEDGE_SLIP_BPS = _f("MAX_HEDGE_SLIP_BPS", 50)          # never cap a hedge further than this past the touch
+MIN_HEDGE_NOTIONAL_USD = _f("MIN_HEDGE_NOTIONAL_USD", 11)  # HL rejects orders under $10: batch small fills
+UNWIND_SLIP_BPS = _f("UNWIND_SLIP_BPS", 50)
+EXIT_SLIP_BPS = _f("EXIT_SLIP_BPS", 50)                    # /exit now and passive-exit hedges
+EXIT_PASSIVE_MAX_HOURS = _f("EXIT_PASSIVE_MAX_HOURS", 48)
+POLL_SECONDS = _f("TRADER_POLL_SECONDS", 1.0)
+REPRICE_MIN_SECONDS = _f("REPRICE_MIN_SECONDS", 2.0)
+GUARD_INTERVAL_SECONDS = _f("GUARD_INTERVAL_SECONDS", 30)
+LIQ_WARN_PCT = _f("LIQ_WARN_PCT", 20)                      # alert when mark is within this % of liquidation
+LIQ_DANGER_PCT = _f("LIQ_DANGER_PCT", 10)
+STOP_BEFORE_LIQ_PCT = _f("STOP_BEFORE_LIQ_PCT", 5)         # protective stop this % short of the liq price
+EXIT_ALERT_MIN_HISTORY_H = _f("EXIT_ALERT_MIN_HISTORY_H", 12)
 
 # ── Funding-arb screener ──
 FUNDING_SCAN_SECONDS = float(os.environ.get("FUNDING_SCAN_SECONDS", "60"))

@@ -1,0 +1,434 @@
+"""Perp-perp arb executor: maker entry hedged fill-by-fill, aggressive and passive exits.
+
+Entry (the old perp-spot design, both legs perps now):
+  1. Rest a post-only order on the MAKER venue joined to its touch (BUY at the bid / SELL at the ask), but
+     only while the basis edge against the other venue's touch clears the floor, and only as much as the
+     other venue's book can hedge at the floor, capped at ENTRY_MAX_CLIP_USD.
+  2. Re-price (cancel/replace, rate-limited) when the touch moves, the edge drops below the floor, or the
+     hedgeable size drifts.
+  3. Every fill is hedged at once with an IOC on the TAKER venue, capped at the price that keeps the pair's
+     edge >= floor - ENTRY_HEDGE_SLIP_BPS. Whatever the cap can't hedge is unwound on the maker venue (IOC,
+     reduce-only) — and if none of a clip could be hedged, the entry stops (the basis collapsed).
+Exit:
+  now      IOC both legs together (reduce-only), a few rounds until flat.
+  passive  mirror of entry with reduce-only orders; the gate is the exit edge >= target (if given); hedges
+           always go through (widening to MAX_HEDGE_SLIP_BPS) — an exit never re-opens a leg.
+Ambiguous orders (timeouts) stop the run and alert: nothing is retried blindly.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+
+import arbmath as am
+import config
+import store
+from feeds import Books
+from trading import AmbiguousOrder, AsterTrader, HLTrader, OrderState, TradeError
+
+log = logging.getLogger(__name__)
+
+
+class Venues:
+    def __init__(self, aster: AsterTrader, hl: HLTrader, books: Books):
+        self.aster, self.hl, self.books = aster, hl, books
+
+    def t(self, venue: str):
+        return self.aster if venue == "aster" else self.hl
+
+    @staticmethod
+    def sym(p, venue: str) -> str:
+        return p["aster_symbol"] if venue == "aster" else p["hl_coin"]
+
+    def step(self, p) -> float:
+        return am.common_step(self.aster.specs[p["aster_symbol"]].step, self.hl.specs[p["hl_coin"]].step)
+
+    def min_notional(self, p) -> float:
+        return max(self.aster.specs[p["aster_symbol"]].min_notional, 10.0)
+
+    async def book(self, p, venue: str):
+        return await self.books.fresh(venue, self.sym(p, venue))
+
+
+class Executor:
+    def __init__(self, conn, v: Venues, notifier):
+        self.conn, self.v, self.n = conn, v, notifier
+        self.tasks: dict[int, asyncio.Task] = {}
+        self.cancel_req: set[int] = set()
+
+    # ── task plumbing ──
+    def busy(self, pid: int) -> bool:
+        t = self.tasks.get(pid)
+        return bool(t and not t.done())
+
+    def spawn(self, pid: int, coro) -> None:
+        t = asyncio.create_task(coro)
+        self.tasks[pid] = t
+        t.add_done_callback(lambda tt, pid=pid: self._done(pid, tt))
+
+    def _done(self, pid: int, t: asyncio.Task) -> None:
+        self.cancel_req.discard(pid)
+        if not t.cancelled() and t.exception():
+            log.error("position %s task crashed", pid, exc_info=t.exception())
+            store.journal(self.conn, f"position {pid}: task crashed: {t.exception()!r}", "ERROR")
+            asyncio.create_task(self.n.alert(f"🚨 arb #{pid}: trader task crashed ({t.exception()!r}). "
+                                             f"Check /pos and /orders; working orders may need cancelling."))
+
+    def request_cancel(self, pid: int) -> bool:
+        if not self.busy(pid):
+            return False
+        self.cancel_req.add(pid)
+        return True
+
+    async def say(self, msg: str) -> None:
+        log.info(msg)
+        await self.n.alert(msg)
+
+    def _fill(self, p, venue: str, phase: str, side: str, qty: float, price: float, maker: bool, oid) -> None:
+        if qty <= 0:
+            return
+        fee = qty * price * am.fee_rate(venue, maker, p["kind"])
+        store.record_fill(self.conn, p["id"], venue, phase, qty if side == "BUY" else -qty, price, fee, maker, oid)
+
+    # ── entry ──
+    async def run_entry(self, pid: int) -> None:
+        p = store.get(self.conn, pid)
+        d, m = p["direction"], p["maker"]
+        t = am.other(m)
+        m_side, t_side = am.side(m, d, "enter"), am.side(t, d, "enter")
+        m_sym, t_sym = Venues.sym(p, m), Venues.sym(p, t)
+        step, min_usd = self.v.step(p), self.v.min_notional(p)
+        floor = p["min_edge_bps"] if p["min_edge_bps"] is not None else config.ENTRY_DEFAULT_MIN_EDGE_BPS
+        store.update(self.conn, pid, state=store.ENTERING)
+        await self.v.books.watch(p["aster_symbol"], p["hl_coin"])
+        if p["leverage"]:
+            try:
+                await self.v.aster.set_leverage(p["aster_symbol"], int(p["leverage"]))
+                await self.v.hl.set_leverage(p["hl_coin"], int(p["leverage"]))
+            except TradeError as e:
+                await self.say(f"⚠️ arb #{pid} {p['key']}: leverage not set ({e}); entering at the current setting")
+        mb = await self.v.book(p, m)
+        if not mb or not mb.bid or not mb.ask:
+            store.update(self.conn, pid, state=store.CANCELLED, note="no book")
+            await self.say(f"arb #{pid} {p['key']}: no {m} book, entry cancelled")
+            return
+        remaining = am.floor_qty(p["target_notional"] / ((mb.bid + mb.ask) / 2), step)
+        deadline = time.monotonic() + (p["timeout_min"] or config.ENTRY_TIMEOUT_MINUTES) * 60
+        order: OrderState | None = None
+        order_px = order_qty = seen = 0.0
+        last_reprice = 0.0
+        unhedged = 0.0
+        maker_px = 0.0                         # price of the maker fills awaiting a hedge
+        aborted, why = False, ""
+        mt = self.v.t(m)
+
+        def absorb(st: OrderState) -> None:
+            nonlocal seen, remaining, unhedged, maker_px
+            delta = round(st.filled - seen, 12)
+            if delta <= 0:
+                return
+            seen = st.filled
+            px = st.avg_price or order_px
+            remaining = max(0.0, round(remaining - delta, 12))
+            maker_px = (maker_px * unhedged + px * delta) / (unhedged + delta)
+            unhedged = round(unhedged + delta, 12)
+            self._fill(p, m, "entry", m_side, delta, px, True, st.order_id)
+
+        async def hedge(force: bool = False) -> None:
+            nonlocal unhedged, aborted, why
+            if unhedged < step:
+                return
+            tb = await self.v.book(p, t)
+            touch = tb.touch(t_side) if tb else 0.0
+            if not force and touch and unhedged * touch < config.MIN_HEDGE_NOTIONAL_USD:
+                return
+            q = am.floor_qty(unhedged, step)
+            cap = am.hedge_cap(m, maker_px, d, "enter", floor - config.ENTRY_HEDGE_SLIP_BPS)
+            if touch:
+                cap = am.clamp_cap(cap, touch, t_side, config.MAX_HEDGE_SLIP_BPS)
+            try:
+                st = await self.v.t(t).taker(t_sym, t_side, q, cap)
+            except AmbiguousOrder as e:
+                unhedged, aborted, why = 0.0, True, f"hedge order ambiguous ({e})"
+                await self.say(f"🚨 arb #{pid} {p['key']}: {t} hedge AMBIGUOUS ({e}). {m} leg filled, {t} fill "
+                               f"unknown: NOT unwinding or retrying. Check /pos and fix by hand.")
+                return
+            except TradeError as e:
+                st = OrderState("", "rejected", 0.0, 0.0)
+                log.warning("hedge rejected: %s", e)
+            hedged = min(st.filled, q)
+            self._fill(p, t, "entry", t_side, hedged, st.avg_price or cap, False, st.order_id)
+            naked = am.floor_qty(unhedged - hedged, step)
+            unhedged = 0.0
+            if naked >= step:
+                if hedged <= 0:
+                    aborted, why = True, "the basis moved past the floor at hedge time"
+                await self.say(f"⚠️ arb #{pid} {p['key']}: hedged {hedged:g} of {q:g} on {t} within the floor; "
+                               f"unwinding {naked:g} on {m}")
+                await self._unwind(p, m, m_side, naked)
+
+        try:
+            while True:
+                done = remaining < step or remaining * (mb.bid or 1) < min_usd * 0.5
+                if pid in self.cancel_req or time.monotonic() > deadline or done or aborted:
+                    if order is not None:
+                        absorb(await mt.cancel(m_sym, order.order_id))
+                        order = None
+                    await hedge(force=True)
+                    if not why:
+                        why = ("cancelled" if pid in self.cancel_req else "timed out" if not done else "filled")
+                    break
+                mb, tb = await self.v.book(p, m), await self.v.book(p, t)
+                if not mb or not tb or not mb.bid or not tb.bid:
+                    await asyncio.sleep(config.POLL_SECONDS)
+                    continue
+                px = mb.join(m_side)
+                ref = tb.touch(t_side)
+                a_px, h_px = (px, ref) if m == "aster" else (ref, px)
+                edge_ok = am.edge_bps(a_px, h_px, d, "enter") >= floor
+                depth = tb.depth_within(t_side, am.hedge_cap(m, px, d, "enter", floor))
+                size = am.floor_qty(min(remaining, config.ENTRY_MAX_CLIP_USD / px, depth), step)
+                size_ok = size >= step and size * px >= min_usd
+                if order is None:
+                    if edge_ok and size_ok:
+                        try:
+                            order = await mt.maker(m_sym, m_side, size, px)
+                            order_px, order_qty, seen = px, size, 0.0
+                            last_reprice = time.monotonic()
+                            if order.filled:
+                                absorb(order)
+                                order = None if order.status != "open" else order
+                        except AmbiguousOrder as e:
+                            aborted, why = True, f"maker order ambiguous ({e})"
+                            await self.say(f"🚨 arb #{pid} {p['key']}: {m} maker order AMBIGUOUS ({e}); stopping "
+                                           f"the entry. Check {m} open orders.")
+                        except TradeError as e:
+                            log.info("maker rejected (will retry): %s", e)
+                else:
+                    st = await mt.query(m_sym, order.order_id)
+                    absorb(st)
+                    if not st.is_open:
+                        order = None
+                    else:
+                        open_qty = order_qty - seen
+                        if ((px != order_px or not edge_ok or abs(min(size, remaining) - open_qty) >= step)
+                                and time.monotonic() - last_reprice >= config.REPRICE_MIN_SECONDS):
+                            absorb(await mt.cancel(m_sym, order.order_id))
+                            order = None
+                await hedge()
+                await asyncio.sleep(config.POLL_SECONDS)
+        except asyncio.CancelledError:
+            raise                                       # shutdown: recovery cancels resting orders on restart
+        await self._finish_entry(pid, why)
+
+    async def _unwind(self, p, venue: str, opened_side: str, qty: float) -> None:
+        close_side = "SELL" if opened_side == "BUY" else "BUY"
+        b = await self.v.book(p, venue)
+        cap = am.slip_px(b.touch(close_side), close_side, config.UNWIND_SLIP_BPS) if b else 0
+        try:
+            st = await self.v.t(venue).taker(Venues.sym(p, venue), close_side, qty, cap, reduce_only=True)
+            self._fill(p, venue, "unwind", close_side, st.filled, st.avg_price or cap, False, st.order_id)
+            if st.filled < qty * 0.999:
+                await self.say(f"🚨 arb #{p['id']} {p['key']}: unwind on {venue} filled {st.filled:g} of {qty:g}: "
+                               f"{qty - st.filled:g} is NAKED. Close it by hand or /exit {p['id']} now.")
+        except TradeError as e:
+            await self.say(f"🚨 arb #{p['id']} {p['key']}: unwind on {venue} FAILED ({e}): {qty:g} is NAKED. "
+                           f"Close it by hand or /exit {p['id']} now.")
+
+    async def _finish_entry(self, pid: int, why: str) -> None:
+        p = store.get(self.conn, pid)
+        lg = store.legs(self.conn, pid)
+        a, h = lg["aster"], lg["hl"]
+        if a.qty and h.qty:
+            edge = am.edge_bps(a.avg, h.avg, p["direction"], "enter")
+            store.update(self.conn, pid, state=store.OPEN, entry_edge_bps=edge, opened_ms=p["opened_ms"] or store.now_ms(),
+                         target_notional=abs(a.qty) * a.avg)
+            gap = "" if abs(abs(a.qty) - abs(h.qty)) < self.v.step(p) else \
+                f"\n⚠️ legs differ: Aster {a.qty:+g} vs HL {h.qty:+g}"
+            await self.say(f"✅ arb #{pid} {p['key']} OPEN ({why}): {abs(a.qty):g} @ Aster {a.avg:g} / HL {h.avg:g}, "
+                           f"entry edge {edge:+.1f}bp, fees ${a.fees + h.fees:.2f}{gap}")
+        elif a.fees or h.fees:
+            realized = a.realized + h.realized - a.fees - h.fees
+            store.update(self.conn, pid, state=store.CANCELLED, realized_usd=realized, closed_ms=store.now_ms(),
+                         note=why)
+            await self.say(f"arb #{pid} {p['key']}: entry ended flat ({why}); unwind cost ${realized:+.2f}")
+        else:
+            store.update(self.conn, pid, state=store.CANCELLED, closed_ms=store.now_ms(), note=why)
+            await self.say(f"arb #{pid} {p['key']}: entry ended with no fills ({why})")
+
+    # ── exits ──
+    async def run_exit_now(self, pid: int, qty: float | None) -> None:
+        p = store.get(self.conn, pid)
+        store.update(self.conn, pid, state=store.EXITING, exit_mode="now")
+        await self.v.books.watch(p["aster_symbol"], p["hl_coin"])
+        step = self.v.step(p)
+        lg = store.legs(self.conn, pid)
+        amount = min(abs(lg["aster"].qty), abs(lg["hl"].qty))
+        amount = am.floor_qty(min(qty, amount) if qty else amount, step)
+        start = {v: lg[v].qty for v in ("aster", "hl")}
+        for _ in range(5):
+            lg = store.legs(self.conn, pid)
+            jobs = []
+            for venue in ("aster", "hl"):
+                left = am.floor_qty(amount - abs(start[venue] - lg[venue].qty), step)
+                if left >= step and lg[venue].qty:
+                    jobs.append(self._close_leg(p, venue, left))
+            if not jobs:
+                break
+            await asyncio.gather(*jobs)
+            await asyncio.sleep(1)
+        await self._finish_exit(pid, "exit now")
+
+    async def _close_leg(self, p, venue: str, qty: float, slip: float | None = None) -> float:
+        lg = store.legs(self.conn, p["id"])[venue]
+        side = "SELL" if lg.qty > 0 else "BUY"
+        b = await self.v.book(p, venue)
+        if not b or not b.bid:
+            return 0.0
+        cap = am.slip_px(b.touch(side), side, slip if slip is not None else config.EXIT_SLIP_BPS)
+        try:
+            st = await self.v.t(venue).taker(Venues.sym(p, venue), side, qty, cap, reduce_only=True)
+        except AmbiguousOrder as e:
+            await self.say(f"🚨 arb #{p['id']} {p['key']}: {venue} close AMBIGUOUS ({e}); check /pos")
+            return 0.0
+        except TradeError as e:
+            log.warning("close %s %s: %s", venue, p["key"], e)
+            return 0.0
+        self._fill(p, venue, "exit", side, st.filled, st.avg_price or cap, False, st.order_id)
+        return st.filled
+
+    async def run_exit_passive(self, pid: int, target: float | None, qty: float | None) -> None:
+        p = store.get(self.conn, pid)
+        d, m = p["direction"], p["maker"]
+        t = am.other(m)
+        m_side, t_side = am.side(m, d, "exit"), am.side(t, d, "exit")
+        m_sym, t_sym = Venues.sym(p, m), Venues.sym(p, t)
+        step, min_usd = self.v.step(p), self.v.min_notional(p)
+        store.update(self.conn, pid, state=store.EXITING, exit_mode="passive", exit_target_bps=target, exit_qty=qty)
+        await self.v.books.watch(p["aster_symbol"], p["hl_coin"])
+        lg = store.legs(self.conn, pid)
+        amount = min(abs(lg["aster"].qty), abs(lg["hl"].qty))
+        remaining = am.floor_qty(min(qty, amount) if qty else amount, step)
+        deadline = time.monotonic() + config.EXIT_PASSIVE_MAX_HOURS * 3600
+        mt = self.v.t(m)
+        order: OrderState | None = None
+        order_px = order_qty = seen = 0.0
+        last_reprice = 0.0
+        unhedged, fails = 0.0, 0
+        why = ""
+
+        def absorb(st: OrderState) -> None:
+            nonlocal seen, remaining, unhedged
+            delta = round(st.filled - seen, 12)
+            if delta <= 0:
+                return
+            seen = st.filled
+            remaining = max(0.0, round(remaining - delta, 12))
+            unhedged = round(unhedged + delta, 12)
+            self._fill(p, m, "exit", m_side, delta, st.avg_price or order_px, True, st.order_id)
+
+        async def hedge(force: bool = False) -> None:
+            nonlocal unhedged, fails
+            if unhedged < step:
+                return
+            tb = await self.v.book(p, t)
+            if not tb or not tb.bid:
+                return
+            if not force and unhedged * tb.touch(t_side) < config.MIN_HEDGE_NOTIONAL_USD:
+                return
+            slip = min(config.EXIT_SLIP_BPS * (1 + fails), config.MAX_HEDGE_SLIP_BPS * 4)
+            got = await self._close_leg(p, t, am.floor_qty(unhedged, step), slip)
+            unhedged = round(unhedged - got, 12)
+            if unhedged >= step:
+                fails += 1
+                if fails in (3, 10):
+                    await self.say(f"🚨 arb #{pid} {p['key']}: exit hedge on {t} keeps failing; {unhedged:g} "
+                                   f"is unhedged. Still retrying, widening the cap.")
+            else:
+                fails = 0
+
+        while True:
+            if pid in self.cancel_req or time.monotonic() > deadline or remaining < step:
+                if order is not None:
+                    absorb(await mt.cancel(m_sym, order.order_id))
+                    order = None
+                while unhedged >= step:                    # an exit must never leave a leg naked
+                    await hedge(force=True)
+                    if unhedged >= step:
+                        await asyncio.sleep(2)
+                why = "cancelled" if pid in self.cancel_req else "done" if remaining < step else "timed out"
+                break
+            mb, tb = await self.v.book(p, m), await self.v.book(p, t)
+            if not mb or not tb or not mb.bid or not tb.bid:
+                await asyncio.sleep(config.POLL_SECONDS)
+                continue
+            px = mb.join(m_side)
+            ref = tb.touch(t_side)
+            a_px, h_px = (px, ref) if m == "aster" else (ref, px)
+            edge_ok = target is None or am.edge_bps(a_px, h_px, d, "exit") >= target
+            size = am.floor_qty(min(remaining, config.ENTRY_MAX_CLIP_USD / px), step)
+            if size * px < min_usd:                         # last bit under the venue minimum: take it
+                size = am.floor_qty(remaining, step)
+            if order is None:
+                if edge_ok and size >= step:
+                    try:
+                        order = await mt.maker(m_sym, m_side, size, px, reduce_only=True)
+                        order_px, order_qty, seen = px, size, 0.0
+                        last_reprice = time.monotonic()
+                        if order.filled:
+                            absorb(order)
+                            order = None if order.status != "open" else order
+                    except AmbiguousOrder as e:
+                        await self.say(f"🚨 arb #{pid} {p['key']}: exit maker order AMBIGUOUS ({e}); stopping. "
+                                       f"Check {m} open orders.")
+                        self.cancel_req.add(pid)
+                    except TradeError as e:
+                        log.info("exit maker rejected (will retry): %s", e)
+            else:
+                st = await mt.query(m_sym, order.order_id)
+                absorb(st)
+                if not st.is_open:
+                    order = None
+                elif ((px != order_px or not edge_ok)
+                      and time.monotonic() - last_reprice >= config.REPRICE_MIN_SECONDS):
+                    absorb(await mt.cancel(m_sym, order.order_id))
+                    order = None
+            await hedge()
+            await asyncio.sleep(config.POLL_SECONDS)
+        await self._finish_exit(pid, f"passive exit {why}")
+
+    async def _finish_exit(self, pid: int, why: str) -> None:
+        p = store.get(self.conn, pid)
+        lg = store.legs(self.conn, pid)
+        a, h = lg["aster"], lg["hl"]
+        step = self.v.step(p)
+        if abs(a.qty) < step and abs(h.qty) < step:
+            funding = await self.funding_since(p)
+            realized = a.realized + h.realized - a.fees - h.fees + funding
+            store.update(self.conn, pid, state=store.CLOSED, closed_ms=store.now_ms(), funding_usd=funding,
+                         realized_usd=realized, note=why)
+            await self.say(f"🏁 arb #{pid} {p['key']} CLOSED ({why}): price {a.realized + h.realized:+.2f} · "
+                           f"funding {funding:+.2f} · fees {-(a.fees + h.fees):+.2f} · P&L ${realized:+.2f}")
+            return
+        store.update(self.conn, pid, state=store.OPEN, exit_mode=None)
+        gap = "" if abs(abs(a.qty) - abs(h.qty)) < step else f" ⚠️ legs differ: Aster {a.qty:+g} vs HL {h.qty:+g}"
+        await self.say(f"arb #{pid} {p['key']}: {why}; still open Aster {a.qty:+g} / HL {h.qty:+g}{gap}")
+
+    async def funding_since(self, p) -> float:
+        start = int(p["opened_ms"] or p["created_ms"])
+        total = 0.0
+        try:
+            for r in await self.v.aster.income(p["aster_symbol"], "FUNDING_FEE", start):
+                total += float(r["income"])
+        except TradeError as e:
+            log.warning("Aster funding: %s", e)
+        try:
+            rows = await self.v.hl.info({"type": "userFunding", "user": self.v.hl.vault, "startTime": start})
+            for r in rows or []:
+                dl = r.get("delta") or {}
+                if dl.get("coin") == p["hl_coin"]:
+                    total += float(dl.get("usdc") or 0)
+        except TradeError as e:
+            log.warning("HL funding: %s", e)
+        return total

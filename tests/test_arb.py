@@ -1,0 +1,232 @@
+"""Executor state machines against fake venues: maker entry hedged per fill, partial hedge -> unwind, failed
+hedge -> abort, exits now / passive; plus the pure maths and leg accounting."""
+from __future__ import annotations
+
+import itertools
+
+import pytest
+
+import arbmath as am
+import config
+import store
+from arb import Executor, Venues
+from feeds import Book
+from trading import OrderState, Spec
+
+
+# ── pure maths ──
+
+def test_sides_and_edges():
+    # long Aster / short HL entry: buy Aster, sell HL; exit reverses
+    assert am.side("aster", -1, "enter") == "BUY" and am.side("hl", -1, "enter") == "SELL"
+    assert am.side("aster", -1, "exit") == "SELL" and am.side("hl", 1, "enter") == "BUY"
+    # bought Aster at 100.0, sold HL at 100.02: 2bp in your favour
+    assert am.edge_bps(100.0, 100.02, -1, "enter") == pytest.approx(2.0, abs=0.01)
+    assert am.edge_bps(100.0, 100.02, -1, "exit") == pytest.approx(-2.0, abs=0.01)
+
+
+def test_hedge_cap_keeps_the_floor():
+    # maker HL sold at 100.02 (long-Aster entry); Aster buy cap for a 0bp floor = 100.02
+    cap = am.hedge_cap("hl", 100.02, -1, "enter", 0.0)
+    assert am.edge_bps(cap, 100.02, -1, "enter") == pytest.approx(0.0, abs=1e-9)
+    # maker Aster bought at 100.0; HL sell cap for +3bp
+    cap = am.hedge_cap("aster", 100.0, -1, "enter", 3.0)
+    assert am.edge_bps(100.0, cap, -1, "enter") == pytest.approx(3.0, abs=1e-6)
+    # short Aster entry, maker Aster sold at 100.05; HL buy cap for -5bp
+    cap = am.hedge_cap("aster", 100.05, 1, "enter", -5.0)
+    assert am.edge_bps(100.05, cap, 1, "enter") == pytest.approx(-5.0, abs=1e-6)
+    assert am.clamp_cap(200.0, 100.0, "BUY", 50) == pytest.approx(100.5)
+
+
+def test_stop_trigger_and_liq_distance():
+    assert am.stop_trigger(110.0, 100.0, 5) == pytest.approx(104.5)        # short: liq above
+    assert am.stop_trigger(90.0, 100.0, 5) == pytest.approx(94.5)          # long: liq below
+    assert am.stop_trigger(101.0, 100.0, 5) is None                         # trigger would be past the mark
+    assert am.liq_distance_pct(90.0, 100.0) == pytest.approx(10.0)
+
+
+def test_leg_accounting():
+    lg = store.Leg()
+    lg.apply(2.0, 100.0, 0.1)
+    lg.apply(1.0, 103.0, 0.05)
+    assert lg.qty == 3.0 and lg.avg == pytest.approx(101.0)
+    lg.apply(-3.0, 102.0, 0.1)
+    assert lg.qty == 0 and lg.realized == pytest.approx(3.0) and lg.fees == pytest.approx(0.25)
+    sh = store.Leg()
+    sh.apply(-2.0, 50.0, 0)
+    sh.apply(1.0, 49.0, 0)
+    assert sh.qty == -1.0 and sh.realized == pytest.approx(1.0)
+
+
+# ── fake venues ──
+
+class FakeBooks:
+    def __init__(self):
+        self.b = {}
+
+    def set(self, venue, sym, bid, ask, depth=1000.0):
+        self.b[(venue, sym)] = Book([(bid, depth)], [(ask, depth)])
+
+    async def watch(self, *a):
+        pass
+
+    def get(self, venue, sym, refresh=True):
+        return self.b.get((venue, sym))
+
+    async def fresh(self, venue, sym):
+        return self.b.get((venue, sym))
+
+
+class FakeTrader:
+    """Maker orders fill `fill_per_query` of their size on each query; takers fill `taker_ratio` of the qty
+    at the touch (if the cap allows it)."""
+    ids = itertools.count(1)
+
+    def __init__(self, venue, books, step=0.01):
+        self.venue, self.books = venue, books
+        self.specs = {"XYZUSDT": Spec(0.01, step, step, 5.0), "XYZ": Spec(0, step, step, 10.0, 2, 1)}
+        self.orders = {}
+        self.taker_ratio = 1.0
+        self.fill_per_query = 1.0
+        self.takers = []
+        self.vault = "0xsub"
+
+    async def maker(self, sym, side, qty, px, reduce_only=False):
+        oid = str(next(self.ids))
+        self.orders[oid] = {"qty": qty, "px": px, "filled": 0.0, "open": True}
+        return OrderState(oid, "open", 0.0, 0.0)
+
+    async def query(self, sym, oid):
+        o = self.orders[oid]
+        if o["open"]:
+            o["filled"] = min(o["qty"], round(o["filled"] + o["qty"] * self.fill_per_query, 12))
+            if o["filled"] >= o["qty"]:
+                o["open"] = False
+        return OrderState(oid, "open" if o["open"] else "filled", o["filled"], o["px"])
+
+    async def cancel(self, sym, oid):
+        o = self.orders[oid]
+        o["open"] = False
+        return OrderState(oid, "cancelled", o["filled"], o["px"])
+
+    async def taker(self, sym, side, qty, cap, reduce_only=False):
+        b = self.books.get(self.venue, sym)
+        touch = b.ask if side == "BUY" else b.bid
+        ok = touch <= cap if side == "BUY" else touch >= cap
+        q = round(qty * self.taker_ratio, 2) if ok else 0.0
+        self.takers.append((side, qty, cap, q, reduce_only))
+        return OrderState(str(next(self.ids)), "filled" if q else "cancelled", q, touch if q else 0.0)
+
+    async def income(self, *a):
+        return [{"income": "0.5"}]
+
+    async def info(self, body):
+        return [{"delta": {"coin": "XYZ", "usdc": "0.25"}}]
+
+
+class Note:
+    def __init__(self):
+        self.msgs = []
+
+    async def alert(self, m):
+        self.msgs.append(m)
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "POLL_SECONDS", 0.001)
+    monkeypatch.setattr(config, "REPRICE_MIN_SECONDS", 0.0)
+    monkeypatch.setattr(config, "ENTRY_MAX_CLIP_USD", 100.0)
+    conn = store.connect(tmp_path / "t.db")
+    books = FakeBooks()
+    books.set("hl", "XYZ", 100.0, 100.02)
+    books.set("aster", "XYZUSDT", 99.98, 100.0)
+    a, h = FakeTrader("aster", books), FakeTrader("hl", books)
+    note = Note()
+    ex = Executor(conn, Venues(a, h, books), note)
+    return conn, ex, a, h, books, note
+
+
+def _new(conn, direction=-1, maker="hl", notional=200.0, min_edge=0.0):
+    return store.create(conn, key="XYZ", aster_symbol="XYZUSDT", hl_coin="XYZ", kind="coin", direction=direction,
+                        maker=maker, state=store.PENDING, target_notional=notional, min_edge_bps=min_edge)
+
+
+async def test_entry_fills_and_hedges_every_clip(env):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)
+    await ex.run_entry(pid)
+    p = store.get(conn, pid)
+    lg = store.legs(conn, pid)
+    assert p["state"] == store.OPEN
+    # two $100 clips of 0.99; the last 0.01 ($1) is under the venue minimum, so the entry stops there
+    assert lg["hl"].qty == pytest.approx(-1.98) and lg["aster"].qty == pytest.approx(1.98)
+    assert p["entry_edge_bps"] == pytest.approx(2.0, abs=0.05)              # sold HL 100.02, bought Aster 100.00
+    assert all(side == "BUY" and not ro for side, *_, ro in a.takers)       # hedges buy Aster, not reduce-only
+    assert "OPEN" in note.msgs[-1]
+
+
+async def test_entry_waits_while_edge_below_floor(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    monkeypatch.setattr(config, "ENTRY_TIMEOUT_MINUTES", 0.0005)
+    pid = _new(conn, min_edge=5.0)                                          # edge is only +2bp
+    await ex.run_entry(pid)
+    assert not h.orders and store.get(conn, pid)["state"] == store.CANCELLED
+
+
+async def test_partial_hedge_unwinds_the_rest(env):
+    conn, ex, a, h, books, note = env
+    a.taker_ratio = 0.5
+    pid = _new(conn, notional=100.0)
+    await ex.run_entry(pid)
+    lg = store.legs(conn, pid)
+    assert abs(lg["aster"].qty) == pytest.approx(abs(lg["hl"].qty), abs=0.011)   # hedged part kept, rest unwound
+    unwinds = [t for t in h.takers if t[4]]
+    assert unwinds and unwinds[0][0] == "BUY"                              # buy back the HL short, reduce-only
+    assert any("unwinding" in m for m in note.msgs)
+
+
+async def test_failed_hedge_aborts_and_ends_flat(env):
+    conn, ex, a, h, books, note = env
+    a.taker_ratio = 0.0
+    pid = _new(conn)
+    await ex.run_entry(pid)
+    p = store.get(conn, pid)
+    lg = store.legs(conn, pid)
+    assert p["state"] == store.CANCELLED and lg["hl"].qty == pytest.approx(0) and lg["aster"].qty == 0
+    assert len(h.orders) == 1                                              # stopped after the first clip
+    assert p["realized_usd"] < 0
+
+
+async def test_exit_now_closes_both_legs_and_books_funding(env):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)
+    await ex.run_entry(pid)
+    await ex.run_exit_now(pid, None)
+    p = store.get(conn, pid)
+    assert p["state"] == store.CLOSED and p["funding_usd"] == pytest.approx(0.75)
+    lg = store.legs(conn, pid)
+    assert lg["aster"].qty == 0 and lg["hl"].qty == 0
+    assert all(t[4] for t in a.takers[-1:]) and all(t[4] for t in h.takers[-1:])   # exits are reduce-only
+
+
+async def test_passive_exit_rests_on_maker_and_hedges(env):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)
+    await ex.run_entry(pid)
+    n_orders = len(h.orders)
+    await ex.run_exit_passive(pid, None, None)
+    p = store.get(conn, pid)
+    assert p["state"] == store.CLOSED
+    assert len(h.orders) > n_orders                                       # exit worked as maker on HL
+    assert a.takers[-1][0] == "SELL" and a.takers[-1][4]                  # hedged by selling Aster, reduce-only
+
+
+async def test_partial_exit_leaves_the_rest_open(env):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)
+    await ex.run_entry(pid)
+    await ex.run_exit_now(pid, 1.0)
+    lg = store.legs(conn, pid)
+    assert store.get(conn, pid)["state"] == store.OPEN
+    assert lg["aster"].qty == pytest.approx(0.98) and lg["hl"].qty == pytest.approx(-0.98)

@@ -3,7 +3,7 @@
 Watches every coin and stock listed as a perp on both **Aster** and **Hyperliquid** (main crypto dex +
 trade.xyz stocks), ranks the funding gap between the two venues net of trading costs, and **alerts on
 Telegram** when one is worth trading by hand: short the perp where longs pay more, long it where they pay
-less. It **never places orders**.
+less. The screener never places orders; the trader (below) does, on command.
 
 It also keeps running the hourly **scam-candidate screen** (`scam_screen.py`); its
 `output/scam_log_*.csv` files feed the wake watch in the hyperdata repo.
@@ -26,6 +26,26 @@ its code is on branch `claude/pensive-goldberg-q8221t`.
 Backtest (30 days to 7 Dec 2026, 51 liquid pairs): most gaps are small (median 4%/yr); holding while a gap
 lasts made about -6% to +10%/yr on capital at 15-25bp round trips, carried by a few names (ASTER, SOPH,
 XMR, WLFI). Hence alerts, not auto-trading.
+
+## Trader (`trader.py`, service `basis-trade-trader`)
+
+Live perp-perp execution on the two arb sub-accounts, ported from the old perp-spot executor:
+
+- **/enter SYMBOL NOTIONAL [min_edge] [maker=hl|aster] [lev=N] [mins=N] [long|short]**: rest a post-only order
+  on the maker venue (default: the thinner book) joined to its touch, only while the basis edge against the
+  other venue's touch clears the floor and only as much as the other book can hedge at the floor (clips of
+  ENTRY_MAX_CLIP_USD). Each fill is hedged at once with an IOC capped at floor - ENTRY_HEDGE_SLIP_BPS; what the
+  cap can't hedge is unwound; a clip that can't be hedged at all stops the entry.
+- **/exit ID now [qty]**: IOC both legs (reduce-only). **/exit ID passive [target] [qty]**: maker on the maker
+  venue, hedged per fill, resting only while the exit edge >= target.
+- **Guard** (every 30s): venue sizes vs the store; one leg gone (stop / liquidation) -> close the other;
+  liquidation distance alerts; reduce-only stops STOP_BEFORE_LIQ_PCT short of each leg's liq price; exit
+  alerts (exit edge at its 24h p90, funding turned against you); /auto starts a passive exit on that alert.
+- **Recovery** on start: cancels leftover maker orders on both sub-accounts (stops stay), resolves
+  interrupted entries/exits, checks integrity. The sub-accounts are assumed to be the arb's alone.
+- State: `data/arb_trades.db` (positions, fills, command queue). Credentials: `ASTER_SUB_API_KEY/SECRET`
+  (the Aster sub-account's own API wallet), `HL_PRIVATE_KEY/HL_WALLET_ADDRESS` (master API wallet, acting for
+  `HL_SUBACCOUNT_ADDRESS` via vaultAddress). `TRADING_ENABLED=0` blocks new entries/exits.
 
 ## Telegram (`control_bot.py`)
 

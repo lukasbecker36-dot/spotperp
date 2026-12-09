@@ -1,0 +1,15 @@
+[Unit]
+Description=Funding-arb trader (live perp-perp maker entries/exits + safety guard on the Aster/HL arb sub-accounts)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/basis-trade
+EnvironmentFile=-/opt/basis-trade/.env
+ExecStart=/opt/basis-trade/.venv/bin/python trader.py
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

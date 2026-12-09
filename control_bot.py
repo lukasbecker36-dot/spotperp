@@ -19,35 +19,45 @@ import aiohttp
 import config
 import funding_arb as fa
 import positions as pos
+import store
+import trade_cmds as tc
 from auth import load_aster_credentials, load_aster_sub_credentials, load_env, load_telegram_credentials
 from venues import Aster, Hyperliquid, VenueError
 
 log = logging.getLogger("control_bot")
 
 ENGINE_SERVICE = "basis-trade.service"
+TRADER_SERVICE = "basis-trade-trader.service"
 CONTROL_SERVICE = "basis-trade-control.service"
 
-HELP = """Funding arb (Aster <-> Hyperliquid perps) — screener + alerts, never trades
+HELP = """Funding arb (Aster <-> Hyperliquid perps) — screener, alerts and a maker-entry trader
 /screen [n] — pairs with a consistent funding gap, best net first
 /screen all [n] — every pair, including ones whose now/24h/3d gaps disagree
 /pair SYMBOL — one pair in detail (BTC, kPEPE, TSLA, xyz:TSLA, ASTERUSDT)
 /alert — alert settings; /alert on|off; /alert 30 (min net %/yr); /alert vol 1000000 (min 24h volume)
 /pos — open arb positions: each leg's uPnL, funding, fees; total P&L; basis; close-now P&L
-/pos set SYMBOL long|short SIZE ENTRY — enter the Aster leg by hand (until the Aster sub-account has an API wallet)
-/pos clear SYMBOL — drop a hand-entered Aster leg
 /balance — the arb sub-accounts on both venues (HL perp/spot, Aster futures USDT)
 /scam [n] | /scam neg | /scam SYMBOL — scam-candidate screen (insider-squeeze setups; hourly)
 /status — engine heartbeat
 /log [n] — last engine journal lines
-/start /stop YES /restart — engine service control
-/update — git pull + restart engine and control bot (deploy latest code)
-"""
+/start /stop YES /restart [trader] — service control
+/update — git pull + restart engine, trader (if idle) and control bot
+""" + "\n" + tc.help_text()
 
 BOT_COMMANDS = [
     {"command": "screen", "description": "Funding gaps HL vs Aster: [n] | all"},
     {"command": "pair", "description": "One pair in detail: SYMBOL"},
     {"command": "alert", "description": "Alert settings: on|off | min %/yr | vol USD"},
     {"command": "pos", "description": "Open arb positions: P&L, funding, fees, basis | set | clear"},
+    {"command": "enter", "description": "Maker entry: SYMBOL NOTIONAL [min_edge] [maker=hl|aster]"},
+    {"command": "exit", "description": "Close: ID|SYMBOL now|passive [target] [qty] | cancel"},
+    {"command": "cancel", "description": "Stop a working entry/exit: ID|SYMBOL"},
+    {"command": "orders", "description": "Managed positions + working orders"},
+    {"command": "trades", "description": "Closed arbs and P&L"},
+    {"command": "adopt", "description": "Manage a pair already open: SYMBOL"},
+    {"command": "stops", "description": "Protective stops: ID|SYMBOL on|off"},
+    {"command": "auto", "description": "Auto passive exit on the exit alert: ID|SYMBOL [off]"},
+    {"command": "flatten", "description": "Close everything now (YES)"},
     {"command": "balance", "description": "Arb sub-account balances on both venues"},
     {"command": "scam", "description": "Scam-candidate screen: [n] | neg | SYMBOL"},
     {"command": "status", "description": "Engine status and heartbeat"},
@@ -170,6 +180,19 @@ class ControlBot:
             return self._cmd_alert(args)
         if command == "pos":
             return await self._cmd_pos(args)
+        if command in ("enter", "exit", "adopt"):
+            snap, _ = _snapshot()
+            rows = (snap or {}).get("rows") or []
+            fn = {"enter": tc.cmd_enter, "exit": tc.cmd_exit, "adopt": tc.cmd_adopt}[command]
+            return await fn(self._tconn(), args, find_row, rows)
+        if command in ("cancel", "stops", "auto"):
+            return await tc.cmd_simple(self._tconn(), command, args)
+        if command == "flatten":
+            return await tc.cmd_flatten(self._tconn(), args)
+        if command == "orders":
+            return tc.cmd_orders(self._tconn())
+        if command == "trades":
+            return tc.cmd_trades(self._tconn(), args)
         if command == "balance":
             return await self._cmd_balance()
         if command == "scam":
@@ -183,6 +206,8 @@ class ControlBot:
         if command == "stop":
             return await self._systemctl("stop") if confirmed else "this stops the engine — repeat as: /stop YES"
         if command == "restart":
+            if args and args[0].lower() == "trader":
+                return await self._systemctl("restart", TRADER_SERVICE)
             return await self._systemctl("restart")
         if command == "update":
             return await self._update()
@@ -315,6 +340,8 @@ class ControlBot:
             books = await self._books(r) if r else None
             out += pos.format_pair(key, aster_legs.get(key), hl_legs.get(key), r, books,
                                    (r or {}).get("kind", "coin"))
+            ml = tc.managed_line(self._tconn(), key)
+            out.append(ml or f"not managed by the trader (/adopt {key} to manage it)")
             out.append("")
         if not sub_creds and not pos.load_manual():
             notes.append("Aster legs can't be read yet: the arb sub-account needs its own API wallet "
@@ -340,6 +367,11 @@ class ControlBot:
         pos.save_manual(recs)
         return (f"Aster leg for {r['key']} saved: {args[1].lower()} {abs(size):g} {r['aster_symbol']} @ {entry:g}. "
                 f"Funding counts from the HL leg's open time.")
+
+    def _tconn(self):
+        if getattr(self, "_trade_conn", None) is None:
+            self._trade_conn = store.connect()
+        return self._trade_conn
 
     async def _cmd_balance(self) -> str:
         lines = []
@@ -428,7 +460,8 @@ class ControlBot:
         except (FileNotFoundError, json.JSONDecodeError, KeyError):
             engine = "engine: NO HEARTBEAT (not running?)"
         result = await self._run(["systemctl", "is-active", ENGINE_SERVICE])
-        return f"{engine}\nservice: {result.stdout.strip() or 'unknown'}\n\n{self._cmd_alert([])}"
+        return (f"{engine}\nservice: {result.stdout.strip() or 'unknown'}\n{tc.cmd_orders(self._tconn())}\n\n"
+                f"{self._cmd_alert([])}")
 
     async def _cmd_log(self, args: list[str]) -> str:
         n = min(int(args[0]), 100) if args and args[0].isdigit() else 20
@@ -458,11 +491,24 @@ class ControlBot:
             return False, f"git pull failed ({branch}):\n{out}"
         return True, f"git pull {branch}: {out.splitlines()[-1] if out else 'ok'}"
 
+    def _trader_restart_note(self) -> str:
+        try:
+            busy = json.loads(config.TRADER_HEARTBEAT_FILE.read_text()).get("tasks") or []
+        except (FileNotFoundError, ValueError):
+            busy = []
+        if busy:
+            return (" | trader NOT restarted: entries/exits working on #" + ", #".join(map(str, busy))
+                    + ". /restart trader once they finish")
+        return " | "
+
     async def _update(self) -> str:
         ok, pull_msg = await self._git_pull()
         if not ok:
             return f"❌ update aborted — {pull_msg}\n(no restart)"
         engine_msg = await self._systemctl("restart", ENGINE_SERVICE)
+        engine_msg += self._trader_restart_note()
+        if "NOT restarted" not in engine_msg:
+            engine_msg += await self._systemctl("restart", TRADER_SERVICE)
         subprocess.Popen(["bash", "-c", f"sleep 3 && sudo systemctl restart {CONTROL_SERVICE}"],
                          start_new_session=True)
         return (f"🔄 {pull_msg}\n{engine_msg}\ncontrol bot restarting in ~3s — send /status in a few seconds")

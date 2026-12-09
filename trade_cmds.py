@@ -1,0 +1,215 @@
+"""Telegram trading commands. The bot validates and queues; trader.py executes and reports on Telegram.
+
+/enter SYMBOL NOTIONAL [MIN_EDGE_BPS] [maker=hl|aster] [lev=N] [mins=N] [long|short]
+/exit ID|SYMBOL now [QTY]  |  passive [TARGET_BPS] [QTY]  |  cancel        (QTY: coins, or $500)
+/cancel ID|SYMBOL    /adopt SYMBOL [maker=hl|aster]    /stops ID|SYMBOL on|off    /auto ID|SYMBOL [off]
+/orders    /trades [n]    /flatten YES
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+import config
+import store
+
+TRADE_HELP = """— trading (live, the two arb sub-accounts) —
+/enter SYMBOL NOTIONAL [min_edge] [maker=hl|aster] [lev=N] [mins=N] [long|short] — maker entry: rest on the maker venue, hedge every fill with an IOC on the other. min_edge = basis edge floor in bp (+ = in your favour; default {floor:g}). maker defaults to the thinner book. Direction defaults to the funding gap's (long/short = the Aster side).
+/exit ID|SYMBOL now [qty] — taker close both legs (qty: coins or $500; omit = all)
+/exit ID|SYMBOL passive [target_bp] [qty] — maker close on the maker venue, hedged per fill; rests only while the exit edge ≥ target
+/cancel ID|SYMBOL — stop a working entry or exit
+/adopt SYMBOL [maker=hl|aster] — manage a pair already open on the sub-accounts
+/stops ID|SYMBOL on|off — protective stops {stop:g}% short of liquidation on both legs (on by default)
+/auto ID|SYMBOL [off] — one-shot passive exit when the exit-opportunity alert fires
+/orders — managed positions and working entries/exits · /trades [n] — closed arbs
+/flatten YES — close everything now (taker)"""
+
+
+def help_text() -> str:
+    return TRADE_HELP.format(floor=config.ENTRY_DEFAULT_MIN_EDGE_BPS, stop=config.STOP_BEFORE_LIQ_PCT)
+
+
+async def _queue_and_wait(conn, cmd: str, wait_s: float = 6.0, **args) -> str:
+    cid = store.queue(conn, cmd, **args)
+    t0 = time.time()
+    while time.time() - t0 < wait_s:
+        r = conn.execute("SELECT status, result FROM commands WHERE id=?", (cid,)).fetchone()
+        if r and r["status"] in ("done", "failed"):
+            return r["result"] or r["status"]
+        await asyncio.sleep(0.4)
+    return f"queued (#{cid}); the trader hasn't picked it up yet — is basis-trade-trader running? (/status)"
+
+
+def _kv_args(args: list[str]) -> tuple[list[str], dict[str, str]]:
+    pos, kv = [], {}
+    for a in args:
+        if "=" in a:
+            k, v = a.split("=", 1)
+            kv[k.lower()] = v
+        else:
+            pos.append(a)
+    return pos, kv
+
+
+def _qty(tok: str | None, row: dict | None) -> float | None:
+    if not tok:
+        return None
+    if tok.startswith("$"):
+        mid = ((row or {}).get("aster_bid", 0) + (row or {}).get("aster_ask", 0)) / 2
+        if not mid:
+            raise ValueError("no price to convert $ to coins")
+        return float(tok[1:]) / mid
+    return float(tok)
+
+
+def _pair_args(row: dict) -> dict:
+    return {"key": row["key"], "aster_symbol": row["aster_symbol"], "hl_coin": row["key"], "kind": row["kind"]}
+
+
+async def cmd_enter(conn, args: list[str], find_row, rows) -> str:
+    pos, kv = _kv_args(args)
+    usage = "usage: /enter SYMBOL NOTIONAL [min_edge_bp] [maker=hl|aster] [lev=N] [mins=N] [long|short]"
+    if len(pos) < 2:
+        return usage
+    row = find_row(rows, pos[0])
+    if row is None:
+        return f"{pos[0]} isn't a pair listed on both venues"
+    try:
+        notional = float(pos[1].lstrip("$"))
+    except ValueError:
+        return usage
+    if notional > config.MAX_POSITION_USD:
+        return f"${notional:,.0f} is over the per-entry cap ${config.MAX_POSITION_USD:,.0f} (MAX_POSITION_USD)"
+    words = [p.lower() for p in pos[2:]]
+    nums = [w for w in words if _isnum(w)]
+    min_edge = float(nums[0]) if nums else None
+    if "long" in words or "short" in words:
+        direction = -1 if "long" in words else 1
+    else:
+        direction = row["direction"] or (1 if row["gap_now_h"] >= 0 else -1)
+    maker = kv.get("maker", "").lower() or ("aster" if row["aster_vol"] < row["hl_vol"] else "hl")
+    if maker not in ("hl", "aster"):
+        return "maker must be hl or aster"
+    for q in store.active(conn):
+        if q["aster_symbol"] == row["aster_symbol"] and q["state"] in (store.PENDING, store.ENTERING, store.EXITING):
+            return f"{row['key']} already has a working entry/exit (#{q['id']})"
+    a = dict(_pair_args(row), direction=direction, maker=maker, notional=notional, min_edge=min_edge,
+             leverage=int(kv["lev"]) if "lev" in kv else None, minutes=float(kv["mins"]) if "mins" in kv else None)
+    res = await _queue_and_wait(conn, "enter", **a)
+    floor = min_edge if min_edge is not None else config.ENTRY_DEFAULT_MIN_EDGE_BPS
+    d = "short Aster / long HL" if direction > 0 else "long Aster / short HL"
+    return (f"{res}: entering {row['key']} {d}, ${notional:,.0f} a leg, maker on {maker.upper()}, "
+            f"edge floor {floor:+g}bp. Fills and the result arrive as alerts; /cancel to stop.")
+
+
+def _isnum(s: str) -> bool:
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
+
+
+async def cmd_exit(conn, args: list[str], find_row, rows) -> str:
+    usage = "usage: /exit ID|SYMBOL now [qty] | passive [target_bp] [qty] | cancel"
+    if len(args) < 2:
+        return usage
+    p = store.find(conn, args[0])
+    if p is None or p["state"] not in store.ACTIVE:
+        return f"no active managed position {args[0]} (/orders)"
+    mode = args[1].lower()
+    if mode == "cancel":
+        return await _queue_and_wait(conn, "cancel", pid=p["id"])
+    row = find_row(rows, p["key"])
+    try:
+        if mode == "now":
+            qty = _qty(args[2] if len(args) > 2 else None, row)
+            return f"#{p['id']} {p['key']}: " + await _queue_and_wait(conn, "exit", pid=p["id"], mode="now", qty=qty)
+        if mode == "passive":
+            rest = args[2:]
+            target = float(rest[0]) if rest and _isnum(rest[0]) and not rest[0].startswith("$") else None
+            qty = _qty(rest[1] if target is not None and len(rest) > 1 else
+                       (rest[0] if rest and target is None else None), row)
+            return f"#{p['id']} {p['key']}: " + await _queue_and_wait(conn, "exit", pid=p["id"], mode="passive",
+                                                                       target=target, qty=qty)
+    except ValueError as e:
+        return f"{usage} ({e})"
+    return usage
+
+
+async def cmd_simple(conn, cmd: str, args: list[str]) -> str:
+    if not args:
+        return f"usage: /{cmd} ID|SYMBOL" + (" on|off" if cmd == "stops" else " [off]" if cmd == "auto" else "")
+    p = store.find(conn, args[0])
+    if p is None:
+        return f"no managed position {args[0]} (/orders)"
+    if cmd == "cancel":
+        return f"#{p['id']}: " + await _queue_and_wait(conn, "cancel", pid=p["id"])
+    on = not (len(args) > 1 and args[1].lower() == "off")
+    return f"#{p['id']} {p['key']} {cmd}: " + await _queue_and_wait(conn, cmd, pid=p["id"], on=on)
+
+
+async def cmd_adopt(conn, args: list[str], find_row, rows) -> str:
+    pos, kv = _kv_args(args)
+    if not pos:
+        return "usage: /adopt SYMBOL [maker=hl|aster]"
+    row = find_row(rows, pos[0])
+    if row is None:
+        return f"{pos[0]} isn't a pair listed on both venues"
+    maker = kv.get("maker", "").lower() or ("aster" if row["aster_vol"] < row["hl_vol"] else "hl")
+    res = await _queue_and_wait(conn, "adopt", **_pair_args(row), maker=maker, wait_s=15)
+    return f"adopt {row['key']}: {res}"
+
+
+async def cmd_flatten(conn, args: list[str]) -> str:
+    if not args or args[-1] != "YES":
+        return "this closes EVERY managed position at market on both venues. Send /flatten YES"
+    return await _queue_and_wait(conn, "flatten", wait_s=10)
+
+
+def cmd_orders(conn) -> str:
+    rows = store.active(conn)
+    try:
+        hb = json.loads(config.TRADER_HEARTBEAT_FILE.read_text())
+        busy, age = set(hb.get("tasks") or []), time.time() - hb["ts_ms"] / 1000
+    except (FileNotFoundError, ValueError, KeyError):
+        busy, age = set(), None
+    head = (f"trader: {'OK' if age is not None and age < 30 else 'NOT RUNNING?'}"
+            + (f" (heartbeat {age:.0f}s ago)" if age is not None else ""))
+    if not rows:
+        return head + "\nno managed positions"
+    out = [head]
+    for p in rows:
+        lg = store.legs(conn, p["id"])
+        d = "S.Ast/L.HL" if p["direction"] > 0 else "L.Ast/S.HL"
+        flags = [f"maker {p['maker']}", "stops" if p["stops"] else "no stops"] + (["auto-exit"] if p["auto_exit"] else [])
+        work = " ⏳working" if p["id"] in busy else ""
+        edge = f" edge {p['entry_edge_bps']:+.1f}bp" if p["entry_edge_bps"] is not None else ""
+        out.append(f"#{p['id']} {p['key']} {d} {p['state']}{work}: Aster {lg['aster'].qty:+g} / HL {lg['hl'].qty:+g}"
+                   f"{edge} · {', '.join(flags)}")
+    return "\n".join(out)
+
+
+def cmd_trades(conn, args: list[str]) -> str:
+    n = int(args[0]) if args and args[0].isdigit() else 10
+    rows = conn.execute("SELECT * FROM positions WHERE state IN ('CLOSED','CANCELLED') ORDER BY id DESC LIMIT ?",
+                        (n,)).fetchall()
+    if not rows:
+        return "no closed arbs yet"
+    out, tot = [], 0.0
+    for p in rows:
+        pnl = p["realized_usd"] or 0.0
+        tot += pnl
+        held = ((p["closed_ms"] or 0) - (p["opened_ms"] or p["created_ms"])) / 3.6e6
+        out.append(f"#{p['id']} {p['key']} {p['state']} {held:.0f}h: P&L ${pnl:+.2f} (funding ${p['funding_usd'] or 0:+.2f})"
+                   + (f" · {p['note']}" if p["note"] else ""))
+    return "\n".join(out + [f"total ${tot:+.2f}"])
+
+
+def managed_line(conn, key: str) -> str | None:
+    for p in store.active(conn):
+        if p["key"] == key:
+            return (f"managed: #{p['id']} {p['state']} · maker {p['maker']} · stops {'on' if p['stops'] else 'off'}"
+                    + (" · auto-exit armed" if p["auto_exit"] else ""))
+    return None

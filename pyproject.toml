@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "aiohttp>=3.9",
     "eth-account>=0.10",
+    "msgpack>=1.0",
     "python-dotenv>=1.0",
 ]
 
@@ -16,7 +17,7 @@ dev = [
 ]
 
 [tool.setuptools]
-py-modules = ["basis", "positions", 
+py-modules = ["arb", "arbmath", "basis", "feeds", "positions", "store", "trade_cmds", "trader", "trading", 
     "config", "auth", "venues", "funding_arb", "live_monitor", "control_bot", "notify", "scam_screen",
 ]
 

@@ -2,8 +2,9 @@
 
 See README.md for what it does. Conventions for working here:
 
-- **Alerts only.** Nothing in this repo places orders. Adding execution is a deliberate future step:
-  maker on one venue hedged by IOC on the other, both legs margined, with liquidation monitoring on each.
+- **Execution lives in `trader.py` / `arb.py` only** (live, real money, the two arb sub-accounts). The screener
+  (`live_monitor.py`) never trades. Ambiguous orders must stop and alert, never retry blindly; exits are
+  reduce-only; the guard never trades to "fix" a size mismatch except closing a naked leg after a stop.
 - **Sign convention**: positive funding = longs pay, on both venues. Every rate in `funding_arb.py` is
   per hour; `gap = Aster - HL`, so `gap > 0` -> short Aster / long HL.
 - **Keep the scam screen running**: hyperdata's wake watch reads `output/scam_log_*.csv`
