@@ -87,6 +87,11 @@ EXIT_ALERT_SUSTAIN_SECONDS = _f("EXIT_ALERT_SUSTAIN_SECONDS", 120)
 
 # ── Funding-arb screener ──
 FUNDING_SCAN_SECONDS = float(os.environ.get("FUNDING_SCAN_SECONDS", "60"))
+# Stream HL's order book (websocket: no request weight) for open positions plus the best this-many pairs on
+# the board, so the HL-maker basis history is priced at HL's actual best bid/ask. Capped in total: a coin
+# once subscribed stays subscribed until restart.
+HL_TOUCH_WATCH_TOP = int(os.environ.get("HL_TOUCH_WATCH_TOP", "30"))
+HL_TOUCH_WATCH_MAX = int(os.environ.get("HL_TOUCH_WATCH_MAX", "120"))
 FUNDING_HISTORY_REFRESH_SECONDS = float(os.environ.get("FUNDING_HISTORY_REFRESH_SECONDS", "3600"))
 FUNDING_PAIRS_REFRESH_SECONDS = float(os.environ.get("FUNDING_PAIRS_REFRESH_SECONDS", "21600"))
 # History (24h / 3d / 7d gaps) is fetched only for pairs with at least this 24h volume on BOTH venues.

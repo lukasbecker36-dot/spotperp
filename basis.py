@@ -11,6 +11,15 @@ basis = Aster price / HL price - 1 (bps). The four series, by which side of each
 Aster is always the taker (touch). HL taker = HL's impact price (fill price for its impact size); HL maker
 = HL mid, a conservative stand-in for resting at the touch (the touch is half HL's spread better).
 Long Aster / short HL wants a LOW entry basis and a HIGH exit basis; short Aster the reverse.
+
+Two more series use HL's ACTUAL best bid/ask (streamed for the pairs that matter: open positions and the
+top of /screen), so an HL-maker order is priced where it really rests:
+
+    aa_hta  Aster ask / HL best ask    long Aster entry, rest on HL | short Aster exit, rest on HL
+    ab_htb  Aster bid / HL best bid    long Aster exit, rest on HL  | short Aster entry, rest on HL
+
+They are NaN where HL's touch wasn't streamed; maker_pcts() uses them once they cover enough of a window
+and falls back to the mid series (labelled) until then.
 """
 from __future__ import annotations
 
@@ -20,23 +29,62 @@ import time
 from array import array
 from pathlib import Path
 
-SERIES = ("aa_hb", "aa_hm", "ab_ha", "ab_hm")
+SERIES = ("aa_hb", "aa_hm", "ab_ha", "ab_hm", "aa_hta", "ab_htb")
 WINDOWS = (("24h", 24), ("7d", 168))
-LOG_FIELDS = ("ts_ms", "key", "a_bid", "a_ask", "h_bid", "h_ask", "h_mid")
+LOG_FIELDS = ("ts_ms", "key", "a_bid", "a_ask", "h_bid", "h_ask", "h_mid", "h_tbid", "h_task")
+NAN = float("nan")
+# The touch series stand in for the mid series once they cover this share of a window's samples.
+TOUCH_MIN_COVERAGE = 0.5
 
 
-def quad(a_bid: float, a_ask: float, h_bid: float, h_ask: float, h_mid: float) -> dict[str, float] | None:
+def quad(a_bid: float, a_ask: float, h_bid: float, h_ask: float, h_mid: float,
+         h_tbid: float = 0.0, h_task: float = 0.0) -> dict[str, float] | None:
     if min(a_bid, a_ask, h_bid, h_ask, h_mid) <= 0:
         return None
+    touch = h_tbid and h_task and h_tbid > 0 and h_task > 0
     return {"aa_hb": (a_ask / h_bid - 1) * 1e4, "aa_hm": (a_ask / h_mid - 1) * 1e4,
-            "ab_ha": (a_bid / h_ask - 1) * 1e4, "ab_hm": (a_bid / h_mid - 1) * 1e4}
+            "ab_ha": (a_bid / h_ask - 1) * 1e4, "ab_hm": (a_bid / h_mid - 1) * 1e4,
+            "aa_hta": (a_ask / h_task - 1) * 1e4 if touch else NAN,
+            "ab_htb": (a_bid / h_tbid - 1) * 1e4 if touch else NAN}
 
 
 def legs(direction: int) -> dict[str, str]:
-    """Which series is entry/exit for a direction (+1 short Aster / long HL, -1 long Aster / short HL)."""
+    """Which series is entry/exit for a direction (+1 short Aster / long HL, -1 long Aster / short HL).
+    _mk = rest on HL priced at HL mid; _mt = rest on HL at its actual best bid/ask."""
     if direction > 0:
-        return {"enter_tt": "ab_ha", "enter_mk": "ab_hm", "exit_tt": "aa_hb", "exit_mk": "aa_hm"}
-    return {"enter_tt": "aa_hb", "enter_mk": "aa_hm", "exit_tt": "ab_ha", "exit_mk": "ab_hm"}
+        return {"enter_tt": "ab_ha", "enter_mk": "ab_hm", "exit_tt": "aa_hb", "exit_mk": "aa_hm",
+                "enter_mt": "ab_htb", "exit_mt": "aa_hta"}
+    return {"enter_tt": "aa_hb", "enter_mk": "aa_hm", "exit_tt": "ab_ha", "exit_mk": "ab_hm",
+            "enter_mt": "aa_hta", "exit_mt": "ab_htb"}
+
+
+def maker_now(q: dict | None, direction: int, phase: str) -> tuple[float | None, str]:
+    """HL-maker edge now for 'enter'|'exit': at HL's actual touch if it was streamed, else at its mid.
+    Returns (edge, "touch"|"mid"), or (None, "") without prices."""
+    if not q:
+        return None, ""
+    lg = legs(direction)
+    t = q.get(lg[phase + "_mt"], NAN)
+    if t == t:                                          # not NaN
+        return edge(t, phase, direction), "touch"
+    return edge(q[lg[phase + "_mk"]], phase, direction), "mid"
+
+
+def maker_pcts(st: dict | None, direction: int, phase: str, window: str = "24h"
+               ) -> tuple[list[float] | None, str]:
+    """HL-maker edge p10/p50/p90 over `window` for 'enter'|'exit': from HL's actual touch once that series
+    covers TOUCH_MIN_COVERAGE of the window's samples, else from HL mid (conservative).
+    Returns (pcts, "touch"|"mid"), or (None, "") without history."""
+    st = st or {}
+    lg = legs(direction)
+    t = st.get(lg[phase + "_mt"]) or {}
+    m = st.get(lg[phase + "_mk"]) or {}
+    n_t = (t.get("n") or {}).get(window) or 0
+    n_all = (m.get("n") or {}).get(window) or 0
+    if t.get(window) and n_all and n_t >= TOUCH_MIN_COVERAGE * n_all:
+        return edge_pcts(t[window], phase + "_mt", direction), "touch"
+    pc = edge_pcts(m.get(window), phase + "_mk", direction)
+    return (pc, "mid") if pc else (None, "")
 
 
 def edge(basis_bps: float, leg: str, direction: int) -> float:
@@ -89,7 +137,7 @@ class BasisHistory:
             self.vals[key] = {s: array("f") for s in SERIES}
         self.ts[key].append(ts_ms)
         for s in SERIES:
-            self.vals[key][s].append(q[s])
+            self.vals[key][s].append(q.get(s, NAN))          # a series missing from a sample = a gap
 
     def trim(self, now_ms: int) -> None:
         cut = now_ms - self.keep_ms
@@ -110,12 +158,13 @@ class BasisHistory:
                 continue
             d: dict = {"hours": round((now_ms - ts[0]) / 3_600_000, 1)}
             for s in SERIES:
-                d[s] = {}
+                d[s] = {"n": {}}
                 v = self.vals[key][s]
                 for name, hours in WINDOWS:
                     start = _first_at_or_after(ts, now_ms - hours * 3_600_000)
-                    xs = sorted(v[start:])
+                    xs = sorted(x for x in v[start:] if x == x)          # touch series carry NaN gaps
                     d[s][name] = [round(pct(xs, q), 2) for q in (0.1, 0.5, 0.9)] if xs else None
+                    d[s]["n"][name] = len(xs)
             out[key] = d
         return out
 
@@ -138,15 +187,21 @@ def log_path(out_dir: Path, ts_ms: int) -> Path:
 
 
 def append_log(out_dir: Path, ts_ms: int, rows: list[tuple]) -> None:
-    """rows: (key, a_bid, a_ask, h_bid, h_ask, h_mid)."""
+    """rows: (key, a_bid, a_ask, h_bid, h_ask, h_mid[, h_tbid, h_task]) — the touch columns 0 when not
+    streamed. A day file started before the touch columns existed keeps its narrower header."""
     p = log_path(out_dir, ts_ms)
     new = not p.exists()
+    wide = True
+    if not new:
+        with p.open(newline="") as f:
+            wide = "h_tbid" in (next(csv.reader(f), []) or [])
     with p.open("a", newline="") as f:
         w = csv.writer(f)
         if new:
             w.writerow(LOG_FIELDS)
         for key, *px in rows:
-            w.writerow([ts_ms, key, *(f"{x:.8g}" for x in px)])
+            px = (list(px) + [0.0, 0.0])[:7] if wide else list(px)[:5]
+            w.writerow([ts_ms, key, *(f"{x:.8g}" if x else "" for x in px)])
 
 
 def load_logs(out_dir: Path, now_ms: int, hours: float = 170) -> BasisHistory:
@@ -166,7 +221,7 @@ def load_logs(out_dir: Path, now_ms: int, hours: float = 170) -> BasisHistory:
                         if ts < start:
                             continue
                         q = quad(float(r["a_bid"]), float(r["a_ask"]), float(r["h_bid"]), float(r["h_ask"]),
-                                 float(r["h_mid"]))
+                                 float(r["h_mid"]), float(r.get("h_tbid") or 0), float(r.get("h_task") or 0))
                         if q:
                             h.add(r["key"], ts, q)
             except (OSError, EOFError, ValueError, KeyError, csv.Error):

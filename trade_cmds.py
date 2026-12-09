@@ -216,9 +216,12 @@ def exit_view(p, row: dict | None, bstats: dict | None) -> list[str]:
     d = p["direction"]
     lg = basis.legs(d)
     q = basis.quad((row or {}).get("aster_bid", 0), (row or {}).get("aster_ask", 0), (row or {}).get("hl_bid", 0),
-                   (row or {}).get("hl_ask", 0), (row or {}).get("hl_mid", 0)) if row else None
-    now = {k: basis.edge(q[lg[k]], k, d) for k in ("exit_tt", "exit_mk")} if q else {}
-    pcs = {k: basis.edge_pcts(((bstats or {}).get(lg[k]) or {}).get("24h"), k, d) for k in ("exit_tt", "exit_mk")}
+                   (row or {}).get("hl_ask", 0), (row or {}).get("hl_mid", 0), (row or {}).get("hl_tbid", 0),
+                   (row or {}).get("hl_task", 0)) if row else None
+    now = {"exit_tt": basis.edge(q[lg["exit_tt"]], "exit", d), "exit_mk": basis.maker_now(q, d, "exit")[0]} if q else {}
+    mk_pc, mk_how = basis.maker_pcts(bstats, d, "exit")
+    pcs = {"exit_tt": basis.edge_pcts(((bstats or {}).get(lg["exit_tt"]) or {}).get("24h"), "exit_tt", d),
+           "exit_mk": mk_pc}
     # The series that matches how this position exits: HL maker if it rests on HL, else taker both ways
     # (an Aster-maker exit fills a little better than T/T; there is no Aster-maker history).
     k = "exit_mk" if p["maker"] == "hl" else "exit_tt"
@@ -242,7 +245,8 @@ def exit_view(p, row: dict | None, bstats: dict | None) -> list[str]:
         out.append("  exit edge now: no prices (engine snapshot missing)")
     rng = [f"{lbl} " + ("/".join(_b(x) for x in pcs[key]) if pcs[key] else "-")
            for lbl, key in (("T/T", "exit_tt"), ("HLmk", "exit_mk"))]
-    out.append(f"  exit edge 24h p10/50/90: {' · '.join(rng)}")
+    out.append(f"  exit edge 24h p10/50/90: {' · '.join(rng)}"
+               + (" (HLmk at HL mid: best bid/ask history still building)" if mk_how == "mid" else ""))
     return out
 
 
@@ -271,7 +275,7 @@ def cmd_orders(conn, rows: list[dict] | None = None, bstats_all: dict | None = N
         if p["state"] in (store.OPEN, store.EXITING):
             out += exit_view(p, snap_rows.get(p["key"]), (bstats_all or {}).get(p["key"]))
     out.append("edges in bp, + = in your favour (the units /exit passive's target uses). T/T = taker both ways; "
-               "HLmk = rest on HL, take Aster (at HL mid: conservative). Entry + exit edge = the basis P&L.")
+               "HLmk = rest on HL at its best bid/ask, take Aster. Entry + exit edge = the basis P&L.")
     return "\n".join(out)
 
 

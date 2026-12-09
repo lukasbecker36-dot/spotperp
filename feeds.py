@@ -83,6 +83,18 @@ class Books:
                 return
             await asyncio.sleep(0.2)
 
+    async def watch_hl(self, hl_coin: str) -> None:
+        """Stream one HL coin's book only (no Aster stream, no waiting for the first frame)."""
+        if hl_coin in self.hl_coins:
+            return
+        self.hl_coins.add(hl_coin)
+        if self._hl_ws is not None:
+            try:
+                await self._hl_ws.send_json({"method": "subscribe",
+                                             "subscription": {"type": "l2Book", "coin": hl_coin}})
+            except Exception:
+                pass
+
     def get(self, venue: str, sym: str, refresh: bool = True) -> Book | None:
         b = self.books.get((venue, sym))
         if b and time.time() - b.ts <= STALE_S:

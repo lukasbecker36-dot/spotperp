@@ -20,7 +20,9 @@ import basis
 import config
 import funding_arb as fa
 import scam_screen
+import store
 from auth import load_env
+from feeds import Books
 from notify import Notifier
 from venues import Aster, Hyperliquid, VenueError
 
@@ -64,6 +66,7 @@ class Engine:
             pass
         self.basis = basis.BasisHistory()
         self.basis_stats_ms = 0
+        self.books = Books(session)                       # HL touch for the pairs that matter (websocket)
         try:
             self.alerts = fa.AlertState.load(json.loads(config.FUNDING_ALERT_STATE_FILE.read_text()))
         except (FileNotFoundError, ValueError):
@@ -76,7 +79,8 @@ class Engine:
             log.info("basis history reloaded for %d pairs", len(self.basis.ts))
         except Exception:
             log.exception("basis history reload failed; starting empty")
-        await asyncio.gather(self._funding_loop(), self._history_loop(), self._scam_loop())
+        await asyncio.gather(self._funding_loop(), self._history_loop(), self._scam_loop(),
+                             self.books._hl_loop())
 
     # ── pairs ──
     async def _refresh_pairs(self) -> None:
@@ -138,6 +142,10 @@ class Engine:
                 hl_vol=m["vol"], aster_hist=self.aster_hist.get(p.aster_symbol),
                 hl_hist=self.hl_hist.get(p.hl_coin), now_ms=now, hl_mid=m.get("mid")))
             rows[-1].hl_oi_capped = p.hl_coin in self.hl_capped
+        for r in rows:                                   # HL's actual touch where it is streamed
+            b = self.books.get("hl", r.key, refresh=False)
+            if b and b.bid and b.ask:
+                r.hl_tbid, r.hl_task = b.bid, b.ask
         settings = fa.load_settings()
         for r in rows:                                   # judged with the operator's /alert settings
             r.why_not = fa.why_not(r, settings["min_apr"], settings["min_vol"])
@@ -153,6 +161,10 @@ class Engine:
             await self._record_basis(rows, now)
         except Exception:
             log.exception("basis record failed")
+        try:
+            await self._watch_touch(rows)
+        except Exception:
+            log.exception("HL touch watch failed")
         if settings["alerts"]:
             msgs = fa.plan_alerts(rows, self.alerts, now, min_apr=settings["min_apr"], min_vol=settings["min_vol"])
             for m in msgs:
@@ -160,13 +172,34 @@ class Engine:
                 await self.notifier.alert(m)
             _write_json(config.FUNDING_ALERT_STATE_FILE, self.alerts.dump())
 
+    async def _watch_touch(self, rows: list[fa.Row]) -> None:
+        """Stream HL books for open arb positions (always) and the best HL_TOUCH_WATCH_TOP pairs on the
+        board (while under HL_TOUCH_WATCH_MAX subscriptions)."""
+        held: list[str] = []
+        try:
+            conn = store.connect()
+            try:
+                held = [p["hl_coin"] for p in store.active(conn)]
+            finally:
+                conn.close()
+        except Exception as e:                           # the trader's DB may not exist yet
+            log.debug("no trade DB for the touch watch: %s", e)
+        best = sorted((r for r in rows if r.direction and not r.hl_oi_capped), key=lambda r: -r.net_apr)
+        for coin in held:
+            await self.books.watch_hl(coin)
+        for r in best[:config.HL_TOUCH_WATCH_TOP]:
+            if len(self.books.hl_coins) >= config.HL_TOUCH_WATCH_MAX:
+                break
+            await self.books.watch_hl(r.key)
+
     async def _record_basis(self, rows: list[fa.Row], now: int) -> None:
         logged = []
         for r in rows:
-            q = basis.quad(r.aster_bid, r.aster_ask, r.hl_bid, r.hl_ask, r.hl_mid)
+            q = basis.quad(r.aster_bid, r.aster_ask, r.hl_bid, r.hl_ask, r.hl_mid, r.hl_tbid, r.hl_task)
             if q:
                 self.basis.add(r.key, now, q)
-                logged.append((r.key, r.aster_bid, r.aster_ask, r.hl_bid, r.hl_ask, r.hl_mid))
+                logged.append((r.key, r.aster_bid, r.aster_ask, r.hl_bid, r.hl_ask, r.hl_mid,
+                               r.hl_tbid, r.hl_task))
         basis.append_log(config.OUTPUT_DIR, now, logged)
         if now - self.basis_stats_ms >= BASIS_STATS_SECONDS * 1000:
             self.basis_stats_ms = now

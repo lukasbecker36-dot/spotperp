@@ -263,3 +263,86 @@ def test_screen_ranks_by_score_not_by_funding_alone():
     bare = fa.format_board([rich_basis], 15, 5, 0.25)
     assert "?" in bare.splitlines()[3]
     assert fa.screen_score(rich_basis, None)["score"] < fa.screen_score(rich_basis, normal)["score"]
+
+
+def test_hl_touch_series_and_maker_edges():
+    import basis
+    q = basis.quad(100.0, 100.1, 99.8, 100.2, 100.0, h_tbid=99.95, h_task=100.05)
+    assert q["ab_htb"] == pytest.approx((100.0 / 99.95 - 1) * 1e4)
+    assert q["aa_hta"] == pytest.approx((100.1 / 100.05 - 1) * 1e4)
+    # Long Aster / short HL exits sell Aster bid + buy back HL at its BEST BID (resting): touch, not mid.
+    e, how = basis.maker_now(q, -1, "exit")
+    assert how == "touch" and e == pytest.approx(basis.edge(q["ab_htb"], "exit", -1))
+    bare = basis.quad(100.0, 100.1, 99.8, 100.2, 100.0)                  # HL touch not streamed
+    assert bare["ab_htb"] != bare["ab_htb"]                              # NaN
+    assert basis.maker_now(bare, -1, "exit")[1] == "mid"
+
+
+def test_maker_percentiles_switch_to_the_touch_once_it_covers_the_window():
+    import basis
+    h = basis.BasisHistory(keep_hours=200)
+    for i in range(100):                    # 100 samples; touch only on the last `k`
+        touch = i >= 40
+        h.add("X", NOW - (99 - i) * 60_000, basis.quad(100.0, 100.1, 99.8, 100.2, 100.0,
+                                                    *((99.9, 100.1) if touch else (0, 0))))
+    st = h.stats(NOW)["X"]
+    assert st["ab_htb"]["n"]["24h"] == 60 and st["ab_hm"]["n"]["24h"] == 100
+    pc, how = basis.maker_pcts(st, -1, "exit")
+    assert how == "touch"                                                 # 60% >= 50% coverage
+    assert pc[1] == pytest.approx(basis.edge((100.0 / 99.9 - 1) * 1e4, "exit", -1), abs=0.01)
+    h2 = basis.BasisHistory(keep_hours=200)
+    for i in range(100):
+        touch = i >= 80                                                   # only 20%: still mid
+        h2.add("X", NOW - (99 - i) * 60_000, basis.quad(100.0, 100.1, 99.8, 100.2, 100.0,
+                                                     *((99.9, 100.1) if touch else (0, 0))))
+    assert basis.maker_pcts(h2.stats(NOW)["X"], -1, "exit")[1] == "mid"
+
+
+def test_basis_log_keeps_touch_columns_and_old_files_still_load(tmp_path):
+    import basis
+    old = basis.log_path(tmp_path, NOW)
+    old.write_text("ts_ms,key,a_bid,a_ask,h_bid,h_ask,h_mid\n")          # a day file from before
+    basis.append_log(tmp_path, NOW, [("X", 100.0, 100.1, 99.8, 100.2, 100.0, 99.9, 100.1)])
+    assert old.read_text().splitlines()[1].count(",") == 6              # kept the narrow header's width
+    new_day = NOW + 86_400_000
+    basis.append_log(tmp_path, new_day, [("X", 100.0, 100.1, 99.8, 100.2, 100.0, 99.9, 100.1)])
+    h = basis.load_logs(tmp_path, new_day + 60_000, hours=48)
+    st = h.stats(new_day + 60_000)["X"]
+    assert st["ab_htb"]["n"]["24h"] == 1 and st["ab_hm"]["n"]["7d"] == 2
+
+
+def test_screen_marks_an_exit_p90_still_priced_at_mid():
+    r = _scored_row(8.0, 0.876)
+    mid_only = {"ab_hm": {"24h": [-2.0, 1.0, 6.0], "n": {"24h": 100}},
+                "aa_hm": {"24h": [-5.0, 0.0, 3.0], "n": {"24h": 100}}}
+    board = fa.format_board([r], 15, 5, 0.25, bstats_all={"XYZ": mid_only})
+    assert "+5.0*" in board.splitlines()[3]
+    touch = dict(mid_only, aa_hta={"24h": [-4.0, -1.0, 2.0], "n": {"24h": 90}})
+    sc = fa.screen_score(r, touch)
+    assert sc["priced"] == "touch" and sc["exit_p90"] == pytest.approx(4.0)
+
+
+async def test_engine_streams_hl_touch_for_positions_and_the_top_of_the_board(tmp_path, monkeypatch):
+    import live_monitor
+    import store
+    monkeypatch.setattr(config, "TRADE_DB_FILE", tmp_path / "t.db")
+    monkeypatch.setattr(config, "HL_TOUCH_WATCH_TOP", 2)
+    monkeypatch.setattr(config, "HL_TOUCH_WATCH_MAX", 3)
+    conn = store.connect()
+    store.create(conn, key="HELD", aster_symbol="HELDUSDT", hl_coin="HELD", kind="coin", direction=1,
+                 maker="hl", state=store.OPEN, target_notional=100.0)
+
+    class B:
+        hl_coins: set = set()
+
+        async def watch_hl(self, c):
+            self.hl_coins.add(c)
+    e = live_monitor.Engine.__new__(live_monitor.Engine)
+    e.books = B()
+    rows = []
+    for k, apr_ in (("A", 0.5), ("B", 0.9), ("C", 0.7), ("D", 0.1)):
+        r = _row()
+        r.key, r.net_apr = k, apr_
+        rows.append(r)
+    await e._watch_touch(rows)
+    assert e.books.hl_coins == {"HELD", "B", "C"}                     # the position + the best 2 by net

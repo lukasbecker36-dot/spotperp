@@ -110,6 +110,8 @@ class Row:
     hl_ask: float = 0.0
     hl_mid: float = 0.0           # HL touch mid: where an HL maker order rests (conservatively)
     hl_oi_capped: bool = False    # HL open interest at its cap: HL refuses new positions, so untradeable
+    hl_tbid: float = 0.0          # HL's ACTUAL best bid/ask, where streamed (open positions + top of the
+    hl_task: float = 0.0          # board); 0 otherwise — an HL maker order rests here, not at the mid
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -339,15 +341,13 @@ def screen_score(r: dict, bstats: dict | None, hold_h: float | None = None) -> d
     hold_h = config.SCREEN_SCORE_HOLD_HOURS if hold_h is None else hold_h
     d = r["direction"] or (1 if r["gap_now_h"] >= 0 else -1)
     q = basis.quad(r.get("aster_bid", 0), r.get("aster_ask", 0), r.get("hl_bid", 0), r.get("hl_ask", 0),
-                   r.get("hl_mid", 0))
+                   r.get("hl_mid", 0), r.get("hl_tbid", 0), r.get("hl_task", 0))
     if q is None:
         return None
-    lg = basis.legs(d)
-    entry_now = basis.edge(q[lg["enter_mk"]], "enter", d)
-    exit_now = basis.edge(q[lg["exit_mk"]], "exit", d)
-    st = bstats or {}
-    ent = basis.edge_pcts((st.get(lg["enter_mk"]) or {}).get("24h"), "enter_mk", d)
-    ext = basis.edge_pcts((st.get(lg["exit_mk"]) or {}).get("24h"), "exit_mk", d)
+    entry_now, _ = basis.maker_now(q, d, "enter")
+    exit_now, _ = basis.maker_now(q, d, "exit")
+    ent, _ = basis.maker_pcts(bstats, d, "enter")
+    ext, ext_how = basis.maker_pcts(bstats, d, "exit")
     exit_ref = ext[2] if ext else exit_now
     kind = r.get("kind", "coin")
     fees = 2 * (taker_fee_aster(kind) + maker_fee_hl(kind)) * 1e4
@@ -356,7 +356,7 @@ def screen_score(r: dict, bstats: dict | None, hold_h: float | None = None) -> d
     return {"direction": d, "entry_now": entry_now, "entry_p10": ent[0] if ent else None,
             "entry_p90": ent[2] if ent else None, "exit_now": exit_now, "exit_p90": ext[2] if ext else None,
             "exit_ref": exit_ref, "fees": fees, "carry_h": carry_h, "carry": carry,
-            "score": entry_now + exit_ref - fees + carry, "history": bool(ext)}
+            "score": entry_now + exit_ref - fees + carry, "history": bool(ext), "priced": ext_how}
 
 
 def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_all: bool = False,
@@ -382,7 +382,8 @@ def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_al
              "-" * 70]
     for sc, r in scored:
         rng = (f"{_b(sc['entry_p10'])}/{_b(sc['entry_p90'])}" if sc["entry_p10"] is not None else "-")
-        ex = _b(sc["exit_p90"]) if sc["history"] else f"{_b(sc['exit_now'])}?"
+        ex = (f"{_b(sc['exit_p90'])}{'' if sc['priced'] == 'touch' else '*'}" if sc["history"]
+              else f"{_b(sc['exit_now'])}?")
         flag = "ALERT" if r["alertable"] else ("no gap" if not r["direction"] else r["why_not"][:16])
         lines.append(f"{r['key'][:9]:<10}{short_dir(sc['direction']):<11}{sc['score']:>+6.0f}{_b(sc['entry_now']):>6}"
                      f"{rng:>10}{ex:>8}{apr(sc['carry_h']):>6}{_usd_short(min(r['aster_vol'], r['hl_vol'])):>6}  "
@@ -394,8 +395,8 @@ def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_al
         "Edges are HL-maker (rest on HL, take Aster), + = in your favour. entry = edge if you enter now; "
         "24h ent = that edge's 24h p10/p90 — entry near its p90 is the rich end, a good moment; near p10 "
         "you are entering at the cheap end.",
-        "exitP90 = the exit edge's 24h p90: where a patient exit has reached in the last day ('?' = no "
-        "history yet, so the exit edge now). carry = the conservative gap (smallest of now/24h/3d, only if "
+        "exitP90 = the exit edge's 24h p90: where a patient exit has reached in the last day, at HL's actual "
+        "best bid/ask ('*' = at HL mid until that history covers the day; '?' = no history, the exit edge now). carry = the conservative gap (smallest of now/24h/3d, only if "
         f"all agree), %/yr in your favour. vol = the thinner venue's 24h volume. flag = the funding alert "
         f"(net over {config.FUNDING_HOLD_HOURS / 24:.0f}d at {min_apr:.0%}/yr).",
         "/pair SYM for detail · /screen all for every pair",
@@ -454,12 +455,18 @@ def _basis_lines(r: dict, d: int, bstats: dict | None, books: dict | None = None
     now.update(live)
     out = [f"basis edge, bp: + = in your favour ({direction_label(d)})",
            f"{'':<11}{'now':>6}  {'24h p10/50/90':<15}{'7d p10/50/90'}"]
+    priced: set[str] = set()
     for label, k in (("enter T/T", "enter_tt"), ("enter HLmk", "enter_mk"),
                      ("exit T/T", "exit_tt"), ("exit HLmk", "exit_mk")):
         st = (bstats or {}).get(lg[k]) or {}
         rng = []
         for w in ("24h", "7d"):
-            pc = basis.edge_pcts(st.get(w), k, d)
+            if k.endswith("_mk"):                       # HL maker: at HL's actual touch once recorded
+                pc, how = basis.maker_pcts(bstats, d, k[:-3], w)
+                if how:
+                    priced.add(f"{w} {how}")
+            else:
+                pc = basis.edge_pcts(st.get(w), k, d)
             rng.append("/".join(_b(x) for x in pc) if pc else "-")
         out.append(f"{label:<11}{_b(now[k]):>6}  {rng[0]:<15}{rng[1]}")
     io_tt, io_mk = now["enter_tt"] + now["exit_tt"], now["enter_mk"] + now["exit_mk"]
@@ -471,8 +478,12 @@ def _basis_lines(r: dict, d: int, bstats: dict | None, books: dict | None = None
     out.append(f"time to profit: T/T {time_to_profit(io_tt, fee_tt, gap, d)}, HL maker "
                f"{time_to_profit(io_mk, fee_mk, gap, d)} (at {which} {apr(gap)}/yr; fees {fee_tt:.1f} / "
                f"{fee_mk:.1f}bp)")
+    hist = ("history at HL's best bid/ask" if priced and all(x.endswith("touch") for x in priced) else
+            "history at HL mid, conservative (best bid/ask history still building)" if priced and
+            not any(x.endswith("touch") for x in priced) else
+            "history: " + ", ".join(sorted(priced)) if priced else "no history yet")
     out.append("T/T = take both (Aster touch, HL impact px). HLmk = rest on HL, take Aster: now at HL's live "
-               + ("best bid/ask" if live else "mid (book unavailable)") + "; history at HL mid (conservative).")
+               + ("best bid/ask" if live else "mid (book unavailable)") + f"; {hist}.")
     hours = (bstats or {}).get("hours")
     if hours is None:
         out.append("(no basis history yet: it builds from every 60s scan)")

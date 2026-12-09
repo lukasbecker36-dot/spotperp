@@ -427,7 +427,7 @@ class Trader:
         fired = []
         if (stats.get("hours") or 0) >= config.EXIT_ALERT_MIN_HISTORY_H:
             p90_tt = (basis.edge_pcts((stats.get(lg_series["exit_tt"]) or {}).get("24h"), "exit_tt", d) or [None] * 3)[2]
-            p90_mk = (basis.edge_pcts((stats.get(lg_series["exit_mk"]) or {}).get("24h"), "exit_mk", d) or [None] * 3)[2]
+            p90_mk = (basis.maker_pcts(stats, d, "exit")[0] or [None] * 3)[2]     # HL's touch once recorded
             for name, edge, p90, fee in (("T/T", tt, p90_tt, fee_tt), ("maker", mk, p90_mk, fee_mk)):
                 if p90 is None or edge < p90:
                     continue
