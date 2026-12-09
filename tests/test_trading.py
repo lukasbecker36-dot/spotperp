@@ -80,7 +80,7 @@ async def test_enter_on_a_held_pair_adds_to_it(tmp_path, monkeypatch):
     store.record_fill(conn, pid, "aster", "entry", 1000.0, 0.31, 0.0, True, None)
     store.record_fill(conn, pid, "hl", "entry", -1000.0, 0.31, 0.0, False, None)
     out = await tc.cmd_enter(conn, ["AERO", "200", "1.5"], find_row, [ROW])
-    assert calls == [("add", {"pid": pid, "notional": 200.0, "min_edge": 1.5, "maker": "aster",
+    assert calls == [("add", {"pid": pid, "notional": 200.0, "min_edge": 1.5, "maker": "hl",
                               "leverage": None, "minutes": None})]
     assert f"#{pid} AERO: adding" in out and "~$310" in out
     # Not the other way: that would shrink it.
