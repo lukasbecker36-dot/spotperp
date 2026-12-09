@@ -15,7 +15,7 @@ import config
 import store
 
 TRADE_HELP = """— trading (live, the two arb sub-accounts) —
-/enter SYMBOL NOTIONAL [min_edge] [maker=hl|aster] [lev=N] [mins=N] [long|short] — maker entry: rest on the maker venue, hedge every fill with an IOC on the other. min_edge = basis edge floor in bp (+ = in your favour; default {floor:g}). maker defaults to the thinner book. Direction defaults to the funding gap's (long/short = the Aster side).
+/enter SYMBOL NOTIONAL [min_edge] [maker=hl|aster] [lev=N] [mins=N] [long|short] — maker entry: rest on the maker venue, hedge every fill with an IOC on the other. min_edge = basis edge floor in bp (+ = in your favour; default {floor:g}). maker defaults to the thinner book. Direction defaults to the funding gap's (long/short = the Aster side). On a pair already held (OPEN) it ADDS NOTIONAL to that position, same direction.
 /exit ID|SYMBOL now [qty] — taker close both legs (qty: coins or $500; omit = all)
 /exit ID|SYMBOL passive [target_bp] [qty] — maker close on the maker venue, hedged per fill; rests only while the exit edge ≥ target
 /cancel ID|SYMBOL — stop a working entry or exit
@@ -79,8 +79,6 @@ async def cmd_enter(conn, args: list[str], find_row, rows) -> str:
         notional = float(pos[1].lstrip("$"))
     except ValueError:
         return usage
-    if notional > config.MAX_POSITION_USD:
-        return f"${notional:,.0f} is over the per-entry cap ${config.MAX_POSITION_USD:,.0f} (MAX_POSITION_USD)"
     words = [p.lower() for p in pos[2:]]
     nums = [w for w in words if _isnum(w)]
     min_edge = float(nums[0]) if nums else None
@@ -91,17 +89,41 @@ async def cmd_enter(conn, args: list[str], find_row, rows) -> str:
     maker = kv.get("maker", "").lower() or ("aster" if row["aster_vol"] < row["hl_vol"] else "hl")
     if maker not in ("hl", "aster"):
         return "maker must be hl or aster"
-    for q in store.active(conn):
-        if q["aster_symbol"] == row["aster_symbol"]:
-            return (f"{row['key']} is already managed as #{q['id']} ({q['state']}); adding to a position isn't "
-                    f"supported yet: /exit it first, or enter a different pair")
-    a = dict(_pair_args(row), direction=direction, maker=maker, notional=notional, min_edge=min_edge,
-             leverage=int(kv["lev"]) if "lev" in kv else None, minutes=float(kv["mins"]) if "mins" in kv else None)
-    res = await _queue_and_wait(conn, "enter", **a)
     floor = min_edge if min_edge is not None else config.ENTRY_DEFAULT_MIN_EDGE_BPS
-    d = "short Aster / long HL" if direction > 0 else "long Aster / short HL"
-    return (f"{res}: entering {row['key']} {d}, ${notional:,.0f} a leg, maker on {maker.upper()}, "
+    lev = int(kv["lev"]) if "lev" in kv else None
+    mins = float(kv["mins"]) if "mins" in kv else None
+    held = next((q for q in store.active(conn) if q["aster_symbol"] == row["aster_symbol"]), None)
+    if held is not None:
+        # Scale up the managed position: one position per pair, because the guard checks each against the
+        # venue totals for its coin — a second position on the same coin would read as a size mismatch.
+        if held["state"] != store.OPEN:
+            return (f"{row['key']} is managed as #{held['id']}, which is {held['state']}: wait for it to "
+                    f"finish (or /cancel {held['id']}) before adding")
+        if ("long" in words or "short" in words) and direction != held["direction"]:
+            return (f"#{held['id']} {row['key']} is {_dir(held['direction'])}; adding the other way would "
+                    f"shrink it — use /exit {held['id']} instead")
+        lg = store.legs(conn, held["id"])
+        cur = abs(lg["aster"].qty) * (lg["aster"].avg or 0)
+        if cur + notional > config.MAX_POSITION_USD:
+            return (f"adding ${notional:,.0f} would take #{held['id']} to ~${cur + notional:,.0f} a leg, over the "
+                    f"cap ${config.MAX_POSITION_USD:,.0f} (MAX_POSITION_USD)")
+        add_maker = kv.get("maker", "").lower() or held["maker"]
+        res = await _queue_and_wait(conn, "add", pid=held["id"], notional=notional, min_edge=min_edge,
+                                    maker=add_maker, leverage=lev, minutes=mins)
+        return (f"#{held['id']} {row['key']}: {res} — adding ${notional:,.0f} a leg to ~${cur:,.0f}, "
+                f"{_dir(held['direction'])}, maker on {add_maker.upper()}, edge floor {floor:+g}bp. "
+                f"Fills arrive as alerts; /cancel {held['id']} stops the add (what's held stays).")
+    if notional > config.MAX_POSITION_USD:
+        return f"${notional:,.0f} is over the per-entry cap ${config.MAX_POSITION_USD:,.0f} (MAX_POSITION_USD)"
+    a = dict(_pair_args(row), direction=direction, maker=maker, notional=notional, min_edge=min_edge,
+             leverage=lev, minutes=mins)
+    res = await _queue_and_wait(conn, "enter", **a)
+    return (f"{res}: entering {row['key']} {_dir(direction)}, ${notional:,.0f} a leg, maker on {maker.upper()}, "
             f"edge floor {floor:+g}bp. Fills and the result arrive as alerts; /cancel to stop.")
+
+
+def _dir(direction: int) -> str:
+    return "short Aster / long HL" if direction > 0 else "long Aster / short HL"
 
 
 def _isnum(s: str) -> bool:

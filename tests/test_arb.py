@@ -269,3 +269,31 @@ async def test_partial_exit_leaves_the_rest_open(env):
     lg = store.legs(conn, pid)
     assert store.get(conn, pid)["state"] == store.OPEN
     assert lg["aster"].qty == pytest.approx(0.98) and lg["hl"].qty == pytest.approx(-0.98)
+
+
+
+async def test_add_scales_up_the_open_position(env):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)
+    await ex.run_entry(pid)
+    before = store.legs(conn, pid)
+    await ex.run_entry(pid, add_notional=100.0)
+    p, lg = store.get(conn, pid), store.legs(conn, pid)
+    assert p["state"] == store.OPEN
+    assert lg["aster"].qty == pytest.approx(before["aster"].qty + 0.99)    # one more $100 clip, both legs
+    assert lg["hl"].qty == pytest.approx(before["hl"].qty - 0.99)
+    assert p["target_notional"] == pytest.approx(abs(lg["aster"].qty) * lg["aster"].avg)
+    assert "add done" in note.msgs[-1] and "+0.99" in note.msgs[-1] and "blended" in note.msgs[-1]
+
+
+async def test_add_that_fills_nothing_leaves_the_position_open(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)
+    await ex.run_entry(pid)
+    before = store.legs(conn, pid)["aster"].qty
+    monkeypatch.setattr(config, "ENTRY_TIMEOUT_MINUTES", 0.0005)
+    store.update(conn, pid, min_edge_bps=5.0)                                 # edge is only +2bp
+    await ex.run_entry(pid, add_notional=100.0)
+    assert store.get(conn, pid)["state"] == store.OPEN
+    assert store.legs(conn, pid)["aster"].qty == pytest.approx(before)
+    assert "nothing added" in note.msgs[-1]

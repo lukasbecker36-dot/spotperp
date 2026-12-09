@@ -92,8 +92,13 @@ class Executor:
         store.record_fill(self.conn, p["id"], venue, phase, qty if side == "BUY" else -qty, price, fee, maker, oid)
 
     # ── entry ──
-    async def run_entry(self, pid: int) -> None:
+    async def run_entry(self, pid: int, add_notional: float | None = None) -> None:
+        """Enter a new position, or (add_notional) scale up an OPEN one: same maker/hedge loop, sized to the
+        addition, fills folded into the same position. The guard leaves it alone while it is ENTERING."""
         p = store.get(self.conn, pid)
+        adding = add_notional is not None
+        start_fill = (self.conn.execute("SELECT COALESCE(MAX(id), 0) FROM fills WHERE position_id=?",
+                                        (pid,)).fetchone()[0] if adding else None)
         d, m = p["direction"], p["maker"]
         t = am.other(m)
         m_side, t_side = am.side(m, d, "enter"), am.side(t, d, "enter")
@@ -117,15 +122,23 @@ class Executor:
                 log.warning("OI-cap check failed: %s", e)
             if p["hl_coin"] in capped:
                 note = "HL open interest is at its cap (HL refuses new positions)"
+                if adding:
+                    store.update(self.conn, pid, state=store.OPEN)
+                    await self.say(f"⛔ arb #{pid} {p['key']}: {note}. Add cancelled, position unchanged.")
+                    return
                 store.update(self.conn, pid, state=store.CANCELLED, note=note)
                 await self.say(f"⛔ arb #{pid} {p['key']}: {note}. Entry cancelled, nothing traded.")
                 return
         mb = await self.v.book(p, m)
         if not mb or not mb.bid or not mb.ask:
+            if adding:
+                store.update(self.conn, pid, state=store.OPEN)
+                await self.say(f"arb #{pid} {p['key']}: no {m} book, add cancelled (position unchanged)")
+                return
             store.update(self.conn, pid, state=store.CANCELLED, note="no book")
             await self.say(f"arb #{pid} {p['key']}: no {m} book, entry cancelled")
             return
-        remaining = am.floor_qty(p["target_notional"] / ((mb.bid + mb.ask) / 2), step)
+        remaining = am.floor_qty((add_notional if adding else p["target_notional"]) / ((mb.bid + mb.ask) / 2), step)
         deadline = time.monotonic() + (p["timeout_min"] or config.ENTRY_TIMEOUT_MINUTES) * 60
         order: OrderState | None = None
         order_px = order_qty = seen = 0.0
@@ -234,7 +247,7 @@ class Executor:
                 await asyncio.sleep(config.POLL_SECONDS)
         except asyncio.CancelledError:
             raise                                       # shutdown: recovery cancels resting orders on restart
-        await self._finish_entry(pid, why)
+        await self._finish_entry(pid, why, start_fill)
 
     async def _unwind(self, p, venue: str, opened_side: str, qty: float) -> None:
         close_side = "SELL" if opened_side == "BUY" else "BUY"
@@ -250,10 +263,40 @@ class Executor:
             await self.say(f"🚨 arb #{p['id']} {p['key']}: unwind on {venue} FAILED ({e}): {qty:g} is NAKED. "
                            f"Close it by hand or /exit {p['id']} now.")
 
-    async def _finish_entry(self, pid: int, why: str) -> None:
+    def _run_legs(self, pid: int, after_fill_id: int) -> dict[str, store.Leg]:
+        """Legs built from this run's fills only (an add), for its own fill prices and edge."""
+        out = {"aster": store.Leg(), "hl": store.Leg()}
+        for f in self.conn.execute("SELECT venue, qty, price, fee FROM fills WHERE position_id=? AND id>? "
+                                   "ORDER BY id", (pid, after_fill_id)):
+            out[f["venue"]].apply(f["qty"], f["price"], f["fee"])
+        return out
+
+    async def _finish_entry(self, pid: int, why: str, add_after_fill: int | None = None) -> None:
         p = store.get(self.conn, pid)
         lg = store.legs(self.conn, pid)
         a, h = lg["aster"], lg["hl"]
+        if add_after_fill is not None:
+            # An add: the position stays OPEN whatever this run did. Report the add's own fills and edge,
+            # and the blend the position now carries.
+            run = self._run_legs(pid, add_after_fill)
+            ra, rh = run["aster"], run["hl"]
+            blended = am.edge_bps(a.avg, h.avg, p["direction"], "enter") if a.qty and h.qty else p["entry_edge_bps"]
+            store.update(self.conn, pid, state=store.OPEN, entry_edge_bps=blended,
+                         target_notional=abs(a.qty) * a.avg if a.qty else p["target_notional"])
+            gap = "" if abs(abs(a.qty) - abs(h.qty)) < self.v.step(p) else \
+                f"\n⚠️ legs differ: Aster {a.qty:+g} vs HL {h.qty:+g}"
+            if ra.qty and rh.qty:
+                run_edge = am.edge_bps(ra.avg, rh.avg, p["direction"], "enter")
+                await self.say(f"➕ arb #{pid} {p['key']} add done ({why}): +{abs(ra.qty):g} @ Aster {ra.avg:g} / "
+                               f"HL {rh.avg:g}, this add's edge {run_edge:+.1f}bp; position now {abs(a.qty):g} "
+                               f"(~${abs(a.qty) * a.avg:,.0f} a leg), blended entry edge {blended:+.1f}bp, "
+                               f"add fees ${ra.fees + rh.fees:.2f}{gap}")
+            else:
+                cost = ra.realized + rh.realized - ra.fees - rh.fees
+                tail = f"; unwind cost ${cost:+.2f}" if (ra.fees or rh.fees) else ""
+                await self.say(f"arb #{pid} {p['key']}: add ended with nothing added ({why}){tail}; position "
+                               f"unchanged at {abs(a.qty):g}{gap}")
+            return
         if a.qty and h.qty:
             edge = am.edge_bps(a.avg, h.avg, p["direction"], "enter")
             store.update(self.conn, pid, state=store.OPEN, entry_edge_bps=edge, opened_ms=p["opened_ms"] or store.now_ms(),

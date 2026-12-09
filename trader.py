@@ -122,7 +122,7 @@ class Trader:
         tmp.replace(config.TRADER_HEARTBEAT_FILE)
 
     async def run_command(self, cmd: str, a: dict) -> str:
-        if not config.TRADING_ENABLED and cmd in ("enter", "exit", "adopt"):
+        if not config.TRADING_ENABLED and cmd in ("enter", "add", "exit", "adopt"):
             return "trading is disabled (TRADING_ENABLED=0)"
         if cmd == "enter":
             pid = store.create(self.conn, key=a["key"], aster_symbol=a["aster_symbol"], hl_coin=a["hl_coin"],
@@ -133,6 +133,18 @@ class Trader:
             self.ex.spawn(pid, self.ex.run_entry(pid))
             return f"#{pid}"
         p = store.get(self.conn, int(a["pid"])) if a.get("pid") else None
+        if cmd == "add":
+            if p is None or p["state"] != store.OPEN:
+                return f"can't add: #{a['pid']} is {p['state'] if p else 'gone'}, not OPEN"
+            if self.ex.busy(p["id"]):
+                return "busy: /cancel the working entry/exit first"
+            # The run reads its floor, maker, leverage and timeout from the position row.
+            store.update(self.conn, p["id"], min_edge_bps=a.get("min_edge"), maker=a.get("maker") or p["maker"],
+                         timeout_min=a.get("minutes"),
+                         **({"leverage": a["leverage"]} if a.get("leverage") else {}))
+            store.journal(self.conn, f"#{p['id']} add {a}")
+            self.ex.spawn(p["id"], self.ex.run_entry(p["id"], add_notional=float(a["notional"])))
+            return "adding"
         if cmd == "cancel":
             return "cancelling" if p and self.ex.request_cancel(p["id"]) else "nothing working"
         if cmd == "exit":

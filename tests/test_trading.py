@@ -67,9 +67,59 @@ async def test_hl_order_state_from_stream_only_when_stream_saw_it():
     assert h._from_feed("1") is None
 
 
-async def test_enter_refuses_a_pair_already_managed(tmp_path, monkeypatch):
+async def test_enter_on_a_held_pair_adds_to_it(tmp_path, monkeypatch):
     conn = store.connect(tmp_path / "t.db")
-    monkeypatch.setattr(tc, "_queue_and_wait", _fake_queue)
-    store.create(conn, key="AERO", aster_symbol="AEROUSDT", hl_coin="AERO", kind="coin", direction=-1,
-                 maker="aster", state=store.OPEN, target_notional=500.0)
-    assert "already managed" in await tc.cmd_enter(conn, ["AERO", "100"], find_row, [ROW])
+    calls = []
+
+    async def q(conn, cmd, wait_s=6.0, **args):
+        calls.append((cmd, args))
+        return "adding"
+    monkeypatch.setattr(tc, "_queue_and_wait", q)
+    pid = store.create(conn, key="AERO", aster_symbol="AEROUSDT", hl_coin="AERO", kind="coin", direction=-1,
+                       maker="aster", state=store.OPEN, target_notional=310.0)
+    store.record_fill(conn, pid, "aster", "entry", 1000.0, 0.31, 0.0, True, None)
+    store.record_fill(conn, pid, "hl", "entry", -1000.0, 0.31, 0.0, False, None)
+    out = await tc.cmd_enter(conn, ["AERO", "200", "1.5"], find_row, [ROW])
+    assert calls == [("add", {"pid": pid, "notional": 200.0, "min_edge": 1.5, "maker": "aster",
+                              "leverage": None, "minutes": None})]
+    assert f"#{pid} AERO: adding" in out and "~$310" in out
+    # Not the other way: that would shrink it.
+    assert "use /exit" in await tc.cmd_enter(conn, ["AERO", "200", "short"], find_row, [ROW])
+    # Not past the per-position cap, counted on what's held plus the add.
+    assert "over the cap" in await tc.cmd_enter(conn, ["AERO", str(config.MAX_POSITION_USD)], find_row, [ROW])
+    # Not while it is still working.
+    store.update(conn, pid, state=store.EXITING)
+    assert "wait for it" in await tc.cmd_enter(conn, ["AERO", "100"], find_row, [ROW])
+    assert len(calls) == 1
+
+
+async def test_trader_add_runs_an_entry_sized_to_the_addition(tmp_path):
+    import trader as trmod
+    conn = store.connect(tmp_path / "t.db")
+    pid = store.create(conn, key="AERO", aster_symbol="AEROUSDT", hl_coin="AERO", kind="coin", direction=-1,
+                       maker="aster", state=store.OPEN, target_notional=300.0, min_edge_bps=2.0)
+    spawned = []
+
+    class Ex:
+        def busy(self, p):
+            return False
+
+        def spawn(self, p, coro):
+            spawned.append(p)
+            coro.close()
+
+        def run_entry(self, p, add_notional=None):
+            spawned.append(add_notional)
+
+            async def _noop():
+                return None
+            return _noop()
+    t = trmod.Trader.__new__(trmod.Trader)
+    t.conn, t.ex = conn, Ex()
+    out = await t.run_command("add", {"pid": pid, "notional": 150.0, "min_edge": None, "maker": "hl",
+                                      "leverage": None, "minutes": None})
+    assert out == "adding" and spawned == [150.0, pid]
+    row = store.get(conn, pid)
+    assert row["maker"] == "hl" and row["min_edge_bps"] is None        # this add's floor (default)
+    store.update(conn, pid, state=store.EXITING)
+    assert "not OPEN" in await t.run_command("add", {"pid": pid, "notional": 1.0})
