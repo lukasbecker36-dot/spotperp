@@ -280,7 +280,11 @@ class Executor:
             try:
                 await self.v.aster.set_margin_type(p["aster_symbol"], True)
             except TradeError as e:
-                problems.append(f"Aster isolated: {e}")
+                if "4168" in str(e):
+                    problems.append("Aster isolated: the sub-account is in Multi-Assets mode, which only allows "
+                                    "cross — /assetmode single to switch it")
+                else:
+                    problems.append(f"Aster isolated: {e}")
         if lev:
             try:
                 await self.v.aster.set_leverage(p["aster_symbol"], lev)

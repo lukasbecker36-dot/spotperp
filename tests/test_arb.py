@@ -439,3 +439,15 @@ async def test_margin_refusal_is_reported_and_the_entry_goes_on(env, monkeypatch
     await ex.run_entry(pid)
     assert any("margin not fully set" in m and "-4048" in m for m in note.msgs)
     assert store.get(conn, pid)["state"] == store.OPEN
+
+
+async def test_multi_assets_refusal_says_what_to_do(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    monkeypatch.setattr(config, "ENTRY_MARGIN_MODE", "isolated")
+
+    async def refuse(sym, isolated):
+        raise TradeError("Aster /fapi/v3/marginType: -4168 Unable to adjust to isolated-margin mode under the "
+                         "Multi-Assets mode.")
+    a.set_margin_type = refuse
+    await ex.run_entry(_new(conn))
+    assert any("Multi-Assets mode" in m and "/assetmode single" in m for m in note.msgs)

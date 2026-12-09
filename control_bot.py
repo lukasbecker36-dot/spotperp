@@ -54,6 +54,7 @@ BOT_COMMANDS = [
     {"command": "cancel", "description": "Stop a working entry/exit: ID|SYMBOL"},
     {"command": "orders", "description": "Positions, exit target vs exit edge now + 24h range"},
     {"command": "fills", "description": "One position's fills, legs and P&L: [ID|SYMBOL]"},
+    {"command": "assetmode", "description": "Aster sub-account asset mode: [single|multi]"},
     {"command": "trades", "description": "Closed arbs and P&L"},
     {"command": "adopt", "description": "Manage a pair already open: SYMBOL"},
     {"command": "stops", "description": "Protective stops: ID|SYMBOL on|off"},
@@ -194,6 +195,8 @@ class ControlBot:
             rows = (snap or {}).get("rows") or []
             fn = {"enter": tc.cmd_enter, "exit": tc.cmd_exit, "adopt": tc.cmd_adopt}[command]
             return await fn(self._tconn(), args, find_row, rows)
+        if command == "assetmode":
+            return await tc.cmd_assetmode(self._tconn(), args)
         if command in ("cancel", "stops", "auto"):
             return await tc.cmd_simple(self._tconn(), command, args)
         if command == "flatten":

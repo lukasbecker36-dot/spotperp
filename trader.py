@@ -189,6 +189,8 @@ class Trader:
             else:
                 await self._ensure_stops(p, *(await self._venue_positions()))
             return "on" if a["on"] else "off"
+        if cmd == "assetmode":
+            return await self.asset_mode(a.get("mode", "status"))
         if cmd == "adopt":
             return await self.adopt(a)
         if cmd == "flatten":
@@ -202,6 +204,29 @@ class Trader:
                     n += 1
             return f"closing {n} position(s)"
         return f"unknown command {cmd}"
+
+    async def asset_mode(self, mode: str) -> str:
+        """/assetmode: the Aster arb sub-account's asset mode. Multi-Assets only allows cross margin, so
+        isolated entries need Single-Asset (margin in USDT only)."""
+        try:
+            multi = await self.v.aster.multi_assets()
+        except TradeError as e:
+            return f"couldn't read the Aster asset mode ({e})"
+        now = "Multi-Assets (cross margin only)" if multi else "Single-Asset (isolated allowed; USDT margin only)"
+        if mode == "status":
+            return f"Aster sub-account: {now}"
+        want_multi = mode == "multi"
+        if want_multi == multi:
+            return f"Aster sub-account is already {now}"
+        try:
+            await self.v.aster.set_multi_assets(want_multi)
+        except TradeError as e:
+            return (f"Aster refused the switch ({e}). It is still {now}. These venues usually refuse while the "
+                    f"account has open positions or orders: try again once it's flat.")
+        store.journal(self.conn, f"Aster asset mode -> {'multi' if want_multi else 'single'}")
+        return ("Aster sub-account switched to "
+                + ("Multi-Assets: cross margin only from now on" if want_multi else
+                   "Single-Asset: new entries can be isolated. Only USDT counts as margin there now."))
 
     async def adopt(self, a: dict) -> str:
         ap, hp = await self._venue_positions()

@@ -181,3 +181,41 @@ async def test_add_refuses_a_leverage_change(tmp_path, monkeypatch):
     store.create(conn, key="AERO", aster_symbol="AEROUSDT", hl_coin="AERO", kind="coin", direction=-1,
                  maker="aster", state=store.OPEN, target_notional=300.0)
     assert "can't change on an add" in await tc.cmd_enter(conn, ["AERO", "100", "lev=5"], find_row, [ROW])
+
+
+async def test_assetmode_reads_switches_and_reports_a_refusal(tmp_path):
+    import trader as trmod
+    from trading import TradeError as TE
+
+    class Aster:
+        multi, refuse, calls = True, None, []
+
+        async def multi_assets(self):
+            return self.multi
+
+        async def set_multi_assets(self, enabled):
+            self.calls.append(enabled)
+            if self.refuse:
+                raise TE(self.refuse)
+            self.multi = enabled
+
+    class V:
+        aster = Aster()
+    t = trmod.Trader.__new__(trmod.Trader)
+    t.conn, t.v = store.connect(tmp_path / "t.db"), V()
+    assert "Multi-Assets (cross margin only)" in await t.asset_mode("status")
+    V.aster.refuse = "Aster /fapi/v3/multiAssetsMargin: -4167 Unable to adjust under open positions."
+    out = await t.asset_mode("single")
+    assert "refused" in out and "-4167" in out and "once it's flat" in out and V.aster.multi
+    V.aster.refuse = None
+    assert "switched to Single-Asset" in await t.asset_mode("single")
+    assert V.aster.calls[-1] is False and not V.aster.multi
+    assert "already Single-Asset" in await t.asset_mode("single")
+
+
+async def test_assetmode_command_usage_and_queue(tmp_path, monkeypatch):
+    conn = store.connect(tmp_path / "t.db")
+    monkeypatch.setattr(tc, "_queue_and_wait", _fake_queue)
+    assert json.loads(await tc.cmd_assetmode(conn, ["SINGLE"])) == {"mode": "single"}
+    assert json.loads(await tc.cmd_assetmode(conn, [])) == {"mode": "status"}
+    assert "usage" in await tc.cmd_assetmode(conn, ["iso"])

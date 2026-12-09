@@ -201,6 +201,24 @@ class AsterTrader:
     async def set_leverage(self, symbol: str, leverage: int) -> None:
         await self._call("POST", "/fapi/v3/leverage", {"symbol": symbol, "leverage": leverage})
 
+    async def multi_assets(self) -> bool:
+        """True if the account is in Multi-Assets mode (cross margin only; isolated is refused, -4168)."""
+        d = await self._call("GET", "/fapi/v3/multiAssetsMargin", {})
+        v = (d or {}).get("multiAssetsMargin")
+        return v is True or str(v).lower() == "true"
+
+    async def set_multi_assets(self, enabled: bool) -> None:
+        """Account-wide asset mode: Multi-Assets (True) or Single-Asset (False). Already in that mode counts
+        as success; any other refusal (e.g. open positions or orders) raises with Aster's reason."""
+        try:
+            await self._call("POST", "/fapi/v3/multiAssetsMargin",
+                             {"multiAssetsMargin": "true" if enabled else "false"})
+        except TradeError as e:
+            low = str(e).lower()
+            if "no need to change" in low or "already" in low:
+                return
+            raise
+
     async def set_margin_type(self, symbol: str, isolated: bool) -> None:
         """ISOLATED or CROSSED for the symbol. Already in that mode (-4046 'No need to change margin type')
         counts as success; any other refusal — e.g. an open position or order on the symbol — raises."""

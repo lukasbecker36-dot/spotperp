@@ -25,6 +25,7 @@ TRADE_HELP = """— trading (live, the two arb sub-accounts) —
 /stops ID|SYMBOL on|off — protective stops {stop:g}% short of liquidation on both legs (on by default)
 /auto ID|SYMBOL [off] — one-shot passive exit when the exit-opportunity alert fires
 /orders — managed positions and working entries/exits · /trades [n] — closed arbs · /fills [ID|SYMBOL] — one position's fills
+/assetmode [single|multi] — the Aster sub-account's asset mode (no arg: show it). Isolated entries need single
 /flatten YES — close everything now (taker)"""
 
 
@@ -189,6 +190,13 @@ async def cmd_adopt(conn, args: list[str], find_row, rows) -> str:
     maker = kv.get("maker", "").lower() or ("aster" if row["aster_vol"] < row["hl_vol"] else "hl")
     res = await _queue_and_wait(conn, "adopt", **_pair_args(row), maker=maker, wait_s=15)
     return f"adopt {row['key']}: {res}"
+
+
+async def cmd_assetmode(conn, args: list[str]) -> str:
+    mode = args[0].lower() if args else "status"
+    if mode not in ("single", "multi", "status"):
+        return "usage: /assetmode [single|multi] — the Aster sub-account's asset mode (no argument: show it)"
+    return await _queue_and_wait(conn, "assetmode", wait_s=12, mode=mode)
 
 
 async def cmd_flatten(conn, args: list[str]) -> str:
