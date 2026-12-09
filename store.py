@@ -40,6 +40,12 @@ CREATE TABLE IF NOT EXISTS commands (
 );
 CREATE TABLE IF NOT EXISTS journal (ts INTEGER NOT NULL, level TEXT NOT NULL, msg TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS entry_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, position_id INTEGER NOT NULL, key TEXT NOT NULL,
+    maker TEXT NOT NULL, direction INTEGER NOT NULL, floor_bps REAL, quoted_bps REAL, achieved_bps REAL,
+    hedged_qty REAL NOT NULL, hedged_usd REAL NOT NULL, unwound_qty REAL NOT NULL,
+    unwind_cost_usd REAL NOT NULL, seconds REAL NOT NULL, reason TEXT, ts INTEGER NOT NULL
+);
 """
 
 

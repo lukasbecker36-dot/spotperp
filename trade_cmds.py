@@ -24,7 +24,7 @@ TRADE_HELP = """— trading (live, the two arb sub-accounts) —
 /adopt SYMBOL [maker=hl|aster] — manage a pair already open on the sub-accounts
 /stops ID|SYMBOL on|off — protective stops {stop:g}% short of liquidation on both legs (on by default)
 /auto ID|SYMBOL [off] — one-shot passive exit when the exit-opportunity alert fires
-/orders — managed positions and working entries/exits · /trades [n] — closed arbs · /fills [ID|SYMBOL] — one position's fills
+/orders — managed positions and working entries/exits · /trades [n] — closed arbs · /fills [ID|SYMBOL] — one position's fills · /entrystats [days] — quoted vs achieved entry edge by maker venue
 /assetmode [single|multi] — the Aster sub-account's asset mode (no arg: show it). Isolated entries need single
 /flatten YES — close everything now (taker)"""
 
@@ -322,6 +322,45 @@ def cmd_fills(conn, args: list[str]) -> str:
             f"so far: realised price {price:+.2f} (unwinds and partial closes), fees {-fees:+.2f}; "
             f"open legs and funding: /pos")
     out.append(tail)
+    return "\n".join(out)
+
+
+def cmd_entrystats(conn, args: list[str]) -> str:
+    """/entrystats [days] — what entries promised vs achieved, by maker venue: is resting on the thinner,
+    wider book worth its bigger quoted edge once fills that get picked off (unwinds) are paid for?"""
+    days = float(args[0]) if args and _isnum(args[0]) else 30.0
+    since = store.now_ms() - int(days * 86_400_000)
+    rows = conn.execute("SELECT * FROM entry_runs WHERE ts >= ? ORDER BY id", (since,)).fetchall()
+    if not rows:
+        return (f"no entry runs recorded in the last {days:g} days (recording started with this version: "
+                "every /enter and add from now on is counted)")
+    out = [f"entry runs by maker venue, last {days:g}d — bp, + = in your favour; weighted by $ hedged",
+           f"{'maker':<6}{'runs':>5}{'hedged':>9}{'quoted':>8}{'achvd':>7}{'unwind':>8}{'net':>7}{'time':>7}"]
+    for maker in ("hl", "aster"):
+        rs = [r for r in rows if r["maker"] == maker]
+        if not rs:
+            continue
+        usd = sum(r["hedged_usd"] for r in rs)
+        qw = [(r["quoted_bps"], r["hedged_usd"]) for r in rs if r["quoted_bps"] is not None and r["hedged_usd"]]
+        aw = [(r["achieved_bps"], r["hedged_usd"]) for r in rs if r["achieved_bps"] is not None]
+        quoted = sum(x * w for x, w in qw) / sum(w for _, w in qw) if qw else None
+        achieved = sum(x * w for x, w in aw) / sum(w for _, w in aw) if aw else None
+        unwind_bp = sum(r["unwind_cost_usd"] for r in rs) / usd * 1e4 if usd else 0.0
+        net = achieved - unwind_bp if achieved is not None else None
+        secs = sorted(r["seconds"] for r in rs)
+        med = secs[len(secs) // 2] / 60
+        out.append(f"{maker.upper():<6}{len(rs):>5}{'$' + format(usd, ',.0f'):>9}{_b(quoted):>8}{_b(achieved):>7}"
+                   f"{_b(-unwind_bp):>8}{_b(net):>7}{med:>6.1f}m")
+    out.append("quoted = the edge the resting order showed when placed, over what filled · achvd = the hedged "
+               "pairs' edge · unwind = buy-back cost of clips that couldn't be hedged, in bp of $ hedged · "
+               "net = achvd + unwind: what the route really delivered · time = median minutes per run.")
+    out.append("")
+    out.append("last runs:")
+    for r in rows[-8:]:
+        t = time.strftime("%d %H:%M", time.gmtime(r["ts"] / 1000))
+        out.append(f"{t} #{r['position_id']} {r['key']} maker {r['maker']}: ${r['hedged_usd']:,.0f} hedged, "
+                   f"quoted {_b(r['quoted_bps'])} → {_b(r['achieved_bps'])}bp, unwound {r['unwound_qty']:g} "
+                   f"(${r['unwind_cost_usd']:.2f}), {r['seconds'] / 60:.1f}m · {r['reason']}")
     return "\n".join(out)
 
 

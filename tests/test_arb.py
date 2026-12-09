@@ -451,3 +451,17 @@ async def test_multi_assets_refusal_says_what_to_do(env, monkeypatch):
     a.set_margin_type = refuse
     await ex.run_entry(_new(conn))
     assert any("Multi-Assets mode" in m and "/assetmode single" in m for m in note.msgs)
+
+
+async def test_entry_runs_record_quoted_vs_achieved_by_maker(env):
+    conn, ex, a, h, books, note = env
+    a.taker_ratio = 0.5                                   # half of each hedge misses: unwinds
+    pid = _new(conn, notional=200.0)
+    await ex.run_entry(pid)
+    r = conn.execute("SELECT * FROM entry_runs WHERE position_id=?", (pid,)).fetchone()
+    assert r["maker"] == "hl" and r["quoted_bps"] == pytest.approx(2.0, abs=0.05)
+    assert r["achieved_bps"] == pytest.approx(2.0, abs=0.05) and r["hedged_qty"] > 0
+    assert r["unwound_qty"] > 0 and r["unwind_cost_usd"] > 0 and r["hedged_usd"] > 0
+    import trade_cmds as tc
+    out = tc.cmd_entrystats(conn, [])
+    assert out.splitlines()[2].startswith("HL") and "last runs:" in out and "maker hl" in out

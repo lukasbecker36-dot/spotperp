@@ -456,8 +456,8 @@ def _basis_lines(r: dict, d: int, bstats: dict | None, books: dict | None = None
     out = [f"basis edge, bp: + = in your favour ({direction_label(d)})",
            f"{'':<11}{'now':>6}  {'24h p10/50/90':<15}{'7d p10/50/90'}"]
     priced: set[str] = set()
-    for label, k in (("enter T/T", "enter_tt"), ("enter HLmk", "enter_mk"),
-                     ("exit T/T", "exit_tt"), ("exit HLmk", "exit_mk")):
+    for label, k in (("enter T/T", "enter_tt"), ("enter HLmk", "enter_mk"), ("enter Astmk", "enter_am"),
+                     ("exit T/T", "exit_tt"), ("exit HLmk", "exit_mk"), ("exit Astmk", "exit_am")):
         st = (bstats or {}).get(lg[k]) or {}
         rng = []
         for w in ("24h", "7d"):
@@ -465,25 +465,35 @@ def _basis_lines(r: dict, d: int, bstats: dict | None, books: dict | None = None
                 pc, how = basis.maker_pcts(bstats, d, k[:-3], w)
                 if how:
                     priced.add(f"{w} {how}")
+            elif k.endswith("_am"):                     # Aster maker: touch history only
+                pc = basis.aster_maker_pcts(bstats, d, k[:-3], w)
             else:
                 pc = basis.edge_pcts(st.get(w), k, d)
             rng.append("/".join(_b(x) for x in pc) if pc else "-")
-        out.append(f"{label:<11}{_b(now[k]):>6}  {rng[0]:<15}{rng[1]}")
+        nk = now.get(k) if (k.endswith("_tt") or k in live or k.endswith("_mk")) else None
+        out.append(f"{label:<11}{_b(nk):>6}  {rng[0]:<15}{rng[1]}")
     io_tt, io_mk = now["enter_tt"] + now["exit_tt"], now["enter_mk"] + now["exit_mk"]
-    out.append(f"in+out now: T/T {io_tt:+.1f}bp, HL maker both ways {io_mk:+.1f}bp (before fees)")
+    io_am = (live["enter_am"] + live["exit_am"]) if "enter_am" in live else None
+    out.append(f"in+out now: T/T {io_tt:+.1f}bp, HL maker both ways {io_mk:+.1f}bp"
+               + (f", Aster maker both ways {io_am:+.1f}bp" if io_am is not None else "") + " (before fees)")
     kind = r.get("kind", "coin")
     fee_tt = 2 * (taker_fee_aster(kind) + taker_fee_hl(kind)) * 1e4
     fee_mk = 2 * (taker_fee_aster(kind) + maker_fee_hl(kind)) * 1e4
     gap, which = r["gap_now_h"], "today's gap"
+    fee_am = 2 * (config.ASTER_MAKER_FEE + taker_fee_hl(kind)) * 1e4
+    am_ttp = f", Aster maker {time_to_profit(io_am, fee_am, gap, d)}" if io_am is not None else ""
     out.append(f"time to profit: T/T {time_to_profit(io_tt, fee_tt, gap, d)}, HL maker "
-               f"{time_to_profit(io_mk, fee_mk, gap, d)} (at {which} {apr(gap)}/yr; fees {fee_tt:.1f} / "
-               f"{fee_mk:.1f}bp)")
+               f"{time_to_profit(io_mk, fee_mk, gap, d)}{am_ttp} (at {which} {apr(gap)}/yr; fees {fee_tt:.1f} / "
+               f"{fee_mk:.1f}" + (f" / {fee_am:.1f}" if am_ttp else "") + "bp)")
     hist = ("history at HL's best bid/ask" if priced and all(x.endswith("touch") for x in priced) else
             "history at HL mid, conservative (best bid/ask history still building)" if priced and
             not any(x.endswith("touch") for x in priced) else
             "history: " + ", ".join(sorted(priced)) if priced else "no history yet")
     out.append("T/T = take both (Aster touch, HL impact px). HLmk = rest on HL, take Aster: now at HL's live "
-               + ("best bid/ask" if live else "mid (book unavailable)") + f"; {hist}.")
+               + ("best bid/ask" if live else "mid (book unavailable)") + f"; {hist}. Astmk = rest on Aster, "
+               "take HL's best bid/ask (history once HL's touch has been recorded for the window). A route's "
+               "edge says nothing about how fast it fills: resting on the thinner book fills slower and gets "
+               "picked off more — /entrystats shows what entries actually achieved by maker venue.")
     hours = (bstats or {}).get("hours")
     if hours is None:
         out.append("(no basis history yet: it builds from every 60s scan)")

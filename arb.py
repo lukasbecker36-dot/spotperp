@@ -148,7 +148,11 @@ class Executor:
         # unwind. The entry edge comes from these: the legs' averages also carry unwound clips' prices
         # (a reduction leaves an average unchanged), which can show a negative edge though every hedged pair
         # cleared the cap (INIT #8: -3.1bp reported).
-        run = {"q": 0.0, "a_val": 0.0, "h_val": 0.0, "unwound": 0.0, "unwind_cost": 0.0}
+        run = {"q": 0.0, "a_val": 0.0, "h_val": 0.0, "unwound": 0.0, "unwind_cost": 0.0,
+               # quoted = the edge the resting order showed against the other venue's touch when placed,
+               # weighted by what filled: what the route PROMISED, vs the hedged pairs' ACHIEVED edge.
+               "quoted_val": 0.0, "maker_q": 0.0, "started": time.time(), "floor": floor}
+        order_quote = 0.0
 
         def absorb(st: OrderState) -> None:
             nonlocal seen, remaining, unhedged, maker_px
@@ -160,6 +164,8 @@ class Executor:
             remaining = max(0.0, round(remaining - delta, 12))
             maker_px = (maker_px * unhedged + px * delta) / (unhedged + delta)
             unhedged = round(unhedged + delta, 12)
+            run["quoted_val"] += delta * order_quote
+            run["maker_q"] += delta
             self._fill(p, m, "entry", m_side, delta, px, True, st.order_id)
 
         async def hedge(force: bool = False) -> None:
@@ -233,7 +239,8 @@ class Executor:
                 px = mb.join(m_side)
                 ref = tb.touch(t_side)
                 a_px, h_px = (px, ref) if m == "aster" else (ref, px)
-                edge_ok = am.edge_bps(a_px, h_px, d, "enter") >= floor
+                edge_now = am.edge_bps(a_px, h_px, d, "enter")
+                edge_ok = edge_now >= floor
                 depth = tb.depth_within(t_side, am.hedge_cap(m, px, d, "enter", floor))
                 size = am.floor_qty(min(remaining, config.ENTRY_MAX_CLIP_USD / px, depth), step)
                 size_ok = size >= step and size * px >= min_usd
@@ -242,6 +249,7 @@ class Executor:
                         try:
                             order = await mt.maker(m_sym, m_side, size, px)
                             order_px, order_qty, seen = px, size, 0.0
+                            order_quote = edge_now
                             last_reprice = time.monotonic()
                             if order.filled:
                                 absorb(order)
@@ -267,6 +275,7 @@ class Executor:
                 await asyncio.sleep(config.POLL_SECONDS)
         except asyncio.CancelledError:
             raise                                       # shutdown: recovery cancels resting orders on restart
+        self._record_run(p, run, why)
         await self._finish_entry(pid, why, start_fill, run)
 
     async def _set_margin(self, p) -> None:
@@ -330,6 +339,20 @@ class Executor:
                                    "ORDER BY id", (pid, after_fill_id)):
             out[f["venue"]].apply(f["qty"], f["price"], f["fee"], lifo=f["phase"] == "unwind")
         return out
+
+    def _record_run(self, p, run: dict, why: str) -> None:
+        """One row per entry/add run for /entrystats: quoted vs achieved edge, unwinds, time — by maker
+        venue, so whether resting on the thinner book's wider spread survives being picked off can be read
+        from real entries instead of argued."""
+        edge, q, a_px, h_px = self._run_summary(run, p["direction"])
+        quoted = run["quoted_val"] / run["maker_q"] if run["maker_q"] else None
+        notional = q * a_px if q else 0.0
+        self.conn.execute(
+            "INSERT INTO entry_runs (position_id, key, maker, direction, floor_bps, quoted_bps, achieved_bps,"
+            " hedged_qty, hedged_usd, unwound_qty, unwind_cost_usd, seconds, reason, ts)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (p["id"], p["key"], p["maker"], p["direction"], run["floor"], quoted, edge, q, notional,
+             run["unwound"], run["unwind_cost"], time.time() - run["started"], why, store.now_ms()))
 
     @staticmethod
     def _run_summary(run: dict | None, d: int) -> tuple[float | None, float, float, float]:

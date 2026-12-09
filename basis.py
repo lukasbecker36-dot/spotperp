@@ -51,11 +51,25 @@ def quad(a_bid: float, a_ask: float, h_bid: float, h_ask: float, h_mid: float,
 def legs(direction: int) -> dict[str, str]:
     """Which series is entry/exit for a direction (+1 short Aster / long HL, -1 long Aster / short HL).
     _mk = rest on HL priced at HL mid; _mt = rest on HL at its actual best bid/ask."""
+    # _am = rest on ASTER at its touch, take HL's touch: the same two touch series as _mt, the other way
+    # round (resting on one venue's touch while taking the other's pairs the same sides of both books).
     if direction > 0:
         return {"enter_tt": "ab_ha", "enter_mk": "ab_hm", "exit_tt": "aa_hb", "exit_mk": "aa_hm",
-                "enter_mt": "ab_htb", "exit_mt": "aa_hta"}
+                "enter_mt": "ab_htb", "exit_mt": "aa_hta", "enter_am": "aa_hta", "exit_am": "ab_htb"}
     return {"enter_tt": "aa_hb", "enter_mk": "aa_hm", "exit_tt": "ab_ha", "exit_mk": "ab_hm",
-            "enter_mt": "aa_hta", "exit_mt": "ab_htb"}
+            "enter_mt": "aa_hta", "exit_mt": "ab_htb", "enter_am": "ab_htb", "exit_am": "aa_hta"}
+
+
+def aster_maker_pcts(st: dict | None, direction: int, phase: str, window: str = "24h") -> list[float] | None:
+    """Aster-maker edge p10/p50/p90 (rest on Aster, take HL's touch) — only from the touch series, once it
+    covers TOUCH_MIN_COVERAGE of the window (there is no mid-priced stand-in for this route)."""
+    st = st or {}
+    s = st.get(legs(direction)[phase + "_am"]) or {}
+    n = (s.get("n") or {}).get(window) or 0
+    n_all = ((st.get(legs(direction)[phase + "_tt"]) or {}).get("n") or {}).get(window) or 0
+    if s.get(window) and n_all and n >= TOUCH_MIN_COVERAGE * n_all:
+        return edge_pcts(s[window], phase + "_am", direction)
+    return None
 
 
 def maker_now(q: dict | None, direction: int, phase: str) -> tuple[float | None, str]:
@@ -113,7 +127,9 @@ def live_maker_edges(books: dict | None, direction: int) -> dict[str, float]:
         enter, leave = a_ask / h_ask - 1, a_bid / h_bid - 1
     else:                  # short Aster: sell Aster bid + buy HL at its bid; exit buy Aster ask + sell HL at its ask
         enter, leave = a_bid / h_bid - 1, a_ask / h_ask - 1
-    return {"enter_mk": edge(enter * 1e4, "enter", direction), "exit_mk": edge(leave * 1e4, "exit", direction)}
+    return {"enter_mk": edge(enter * 1e4, "enter", direction), "exit_mk": edge(leave * 1e4, "exit", direction),
+            # Aster maker: rest on Aster's touch, take HL's — the same two ratios, the other way round.
+            "enter_am": edge(leave * 1e4, "enter", direction), "exit_am": edge(enter * 1e4, "exit", direction)}
 
 
 def pct(sorted_vals, q: float) -> float:

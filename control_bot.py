@@ -55,6 +55,7 @@ BOT_COMMANDS = [
     {"command": "orders", "description": "Positions, exit target vs exit edge now + 24h range"},
     {"command": "fills", "description": "One position's fills, legs and P&L: [ID|SYMBOL]"},
     {"command": "assetmode", "description": "Aster sub-account asset mode: [single|multi]"},
+    {"command": "entrystats", "description": "Entries: quoted vs achieved edge by maker venue"},
     {"command": "trades", "description": "Closed arbs and P&L"},
     {"command": "adopt", "description": "Manage a pair already open: SYMBOL"},
     {"command": "stops", "description": "Protective stops: ID|SYMBOL on|off"},
@@ -208,6 +209,8 @@ class ControlBot:
             return tc.cmd_trades(self._tconn(), args)
         if command == "fills":
             return tc.cmd_fills(self._tconn(), args)
+        if command == "entrystats":
+            return tc.cmd_entrystats(self._tconn(), args)
         if command == "balance":
             return await self._cmd_balance()
         if command == "scam":
