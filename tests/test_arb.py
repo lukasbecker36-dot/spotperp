@@ -11,7 +11,7 @@ import config
 import store
 from arb import Executor, Venues
 from feeds import Book
-from trading import OrderState, Spec
+from trading import OrderState, Spec, TradeError
 
 
 # ── pure maths ──
@@ -207,6 +207,34 @@ async def test_failed_hedge_aborts_and_ends_flat(env):
     assert p["state"] == store.CANCELLED and lg["hl"].qty == pytest.approx(0) and lg["aster"].qty == 0
     assert len(h.orders) == 1                                              # stopped after the first clip
     assert p["realized_usd"] < 0
+
+
+async def test_hl_at_oi_cap_cancels_before_trading(env):
+    conn, ex, a, h, books, note = env
+
+    async def capped():
+        return {"XYZ"}
+    h.at_oi_cap = capped
+    pid = _new(conn, maker="aster")
+    await ex.run_entry(pid)
+    p = store.get(conn, pid)
+    assert p["state"] == store.CANCELLED and "open interest" in p["note"]
+    assert not a.orders and not h.orders and not h.takers
+
+
+async def test_rejected_hedge_says_so_and_aborts(env):
+    conn, ex, a, h, books, note = env
+
+    async def reject(*a_, **k):
+        raise TradeError("HL IOC XYZ: Cannot increase position when open interest is at cap")
+    h.taker = reject
+    pid = _new(conn, maker="aster")
+    await ex.run_entry(pid)
+    p = store.get(conn, pid)
+    lg = store.legs(conn, pid)
+    assert p["state"] == store.CANCELLED and "rejected the hedge" in p["note"] and "open interest" in p["note"]
+    assert lg["aster"].qty == pytest.approx(0) and len(a.orders) == 1
+    assert not any("moved past the floor" in m for m in note.msgs)
 
 
 async def test_exit_now_closes_both_legs_and_books_funding(env):

@@ -108,6 +108,18 @@ class Executor:
                 await self.v.hl.set_leverage(p["hl_coin"], int(p["leverage"]))
             except TradeError as e:
                 await self.say(f"⚠️ arb #{pid} {p['key']}: leverage not set ({e}); entering at the current setting")
+        cap_check = getattr(self.v.hl, "at_oi_cap", None)
+        if cap_check:
+            try:
+                capped = await cap_check()
+            except Exception as e:                     # noqa: BLE001 - a hedge reject still aborts safely
+                capped = set()
+                log.warning("OI-cap check failed: %s", e)
+            if p["hl_coin"] in capped:
+                note = "HL open interest is at its cap (HL refuses new positions)"
+                store.update(self.conn, pid, state=store.CANCELLED, note=note)
+                await self.say(f"⛔ arb #{pid} {p['key']}: {note}. Entry cancelled, nothing traded.")
+                return
         mb = await self.v.book(p, m)
         if not mb or not mb.bid or not mb.ask:
             store.update(self.conn, pid, state=store.CANCELLED, note="no book")
@@ -157,14 +169,16 @@ class Executor:
             except TradeError as e:
                 st = OrderState("", "rejected", 0.0, 0.0)
                 log.warning("hedge rejected: %s", e)
+                aborted, why = True, f"{t} rejected the hedge ({e})"
             hedged = min(st.filled, q)
             self._fill(p, t, "entry", t_side, hedged, st.avg_price or cap, False, st.order_id)
             naked = am.floor_qty(unhedged - hedged, step)
             unhedged = 0.0
             if naked >= step:
-                if hedged <= 0:
+                if hedged <= 0 and not aborted:
                     aborted, why = True, "the basis moved past the floor at hedge time"
-                await self.say(f"⚠️ arb #{pid} {p['key']}: hedged {hedged:g} of {q:g} on {t} within the floor; "
+                reason = why if st.status == "rejected" else "within the floor"
+                await self.say(f"⚠️ arb #{pid} {p['key']}: hedged {hedged:g} of {q:g} on {t} ({reason}); "
                                f"unwinding {naked:g} on {m}")
                 await self._unwind(p, m, m_side, naked)
 

@@ -256,6 +256,14 @@ class HLTrader:
                 self.specs[u["name"]] = Spec(tick=0.0, step=step, min_qty=step, min_notional=10.0,
                                              sz_decimals=szd, asset=offsets.get(dex, 0) + i)
 
+    async def at_oi_cap(self) -> set[str]:
+        """Coins where HL refuses orders that increase a position (open interest at its cap)."""
+        out: set[str] = set()
+        for dex in config.HL_DEXES:
+            got = await self.info({"type": "perpsAtOpenInterestCap", **({"dex": dex} if dex else {})})
+            out.update(c for c in (got or []) if isinstance(c, str))
+        return out
+
     def _nonce(self) -> int:
         n = max(int(time.time() * 1000), self._last_nonce + 1)
         self._last_nonce = n
