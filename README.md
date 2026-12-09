@@ -20,6 +20,10 @@ its code is on branch `claude/pensive-goldberg-q8221t`.
 - **Estimated gap** = the smallest of now / 24h / 3d, and only if all three point the same way.
 - **Net** = estimated gap held for 7 days, less a round trip: taker fees on four fills plus both
   venues' spreads (HL impact prices). Shown annualised.
+- **/screen ranks by a score** in bp for entering now and holding 24h (`SCREEN_SCORE_HOLD_HOURS`): entry
+  basis edge now + the exit edge's 24h p90 (where a patient exit has reached) − round-trip fees + the
+  estimated gap's carry over the hold. Edges are the HL-maker series (+ = in your favour). Without basis
+  history the exit edge now stands in and the row is marked `?`.
 - **Alert** when net clears `/alert` (default 25%/yr) with $500k+ 24h volume on both venues and venue
   prices within 2%, held for 15 minutes. One alert per episode, then a note when it fades or flips.
 
@@ -35,7 +39,10 @@ Live perp-perp execution on the two arb sub-accounts, ported from the old perp-s
   on the maker venue (default: the thinner book) joined to its touch, only while the basis edge against the
   other venue's touch clears the floor and only as much as the other book can hedge at the floor (clips of
   ENTRY_MAX_CLIP_USD). Each fill is hedged at once with an IOC capped at floor - ENTRY_HEDGE_SLIP_BPS; what the
-  cap can't hedge is unwound; a clip that can't be hedged at all stops the entry.
+  cap can't hedge is unwound; a clip that can't be hedged at all stops the entry. On a pair already held
+  (OPEN) /enter **adds** NOTIONAL to that position (same direction; the total stays under MAX_POSITION_USD).
+- **/orders**: per position, the exit target (or the 24h-p90 level the exit alert watches), the exit edge
+  now (T/T and HL maker) with the distance to the target, and the exit edge's 24h p10/50/90.
 - **/exit ID now [qty]**: IOC both legs (reduce-only). **/exit ID passive [target] [qty]**: maker on the maker
   venue, hedged per fill, resting only while the exit edge >= target.
 - **Guard** (every 30s): venue sizes vs the store; one leg gone (stop / liquidation) -> close the other;

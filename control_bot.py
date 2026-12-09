@@ -31,7 +31,7 @@ TRADER_SERVICE = "basis-trade-trader.service"
 CONTROL_SERVICE = "basis-trade-control.service"
 
 HELP = """Funding arb (Aster <-> Hyperliquid perps) — screener, alerts and a maker-entry trader
-/screen [n] — pairs with a consistent funding gap, best net first
+/screen [n] — pairs with a consistent funding gap, ranked by score: basis entry now + the pair's 24h-p90 exit - fees + 24h of carry
 /screen all [n] — every pair, including ones whose now/24h/3d gaps disagree
 /pair SYMBOL — one pair in detail (BTC, kPEPE, TSLA, xyz:TSLA, ASTERUSDT)
 /alert — alert settings; /alert on|off; /alert 30 (min net %/yr); /alert vol 1000000 (min 24h volume)
@@ -45,14 +45,14 @@ HELP = """Funding arb (Aster <-> Hyperliquid perps) — screener, alerts and a m
 """ + "\n" + tc.help_text()
 
 BOT_COMMANDS = [
-    {"command": "screen", "description": "Funding gaps HL vs Aster: [n] | all"},
+    {"command": "screen", "description": "Arb board scored on basis + funding: [n] | all"},
     {"command": "pair", "description": "One pair in detail: SYMBOL"},
     {"command": "alert", "description": "Alert settings: on|off | min %/yr | vol USD"},
     {"command": "pos", "description": "Open arb positions: P&L, funding, fees, basis | set | clear"},
     {"command": "enter", "description": "Maker entry: SYMBOL NOTIONAL [min_edge] [maker=hl|aster]"},
     {"command": "exit", "description": "Close: ID|SYMBOL now|passive [target] [qty] | cancel"},
     {"command": "cancel", "description": "Stop a working entry/exit: ID|SYMBOL"},
-    {"command": "orders", "description": "Managed positions + working orders"},
+    {"command": "orders", "description": "Positions, exit target vs exit edge now + 24h range"},
     {"command": "trades", "description": "Closed arbs and P&L"},
     {"command": "adopt", "description": "Manage a pair already open: SYMBOL"},
     {"command": "stops", "description": "Protective stops: ID|SYMBOL on|off"},
