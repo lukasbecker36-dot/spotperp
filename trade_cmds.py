@@ -261,10 +261,15 @@ def cmd_orders(conn, rows: list[dict] | None = None, bstats_all: dict | None = N
         busy, age = set(), None
     head = (f"trader: {'OK' if age is not None and age < 30 else 'NOT RUNNING?'}"
             + (f" (heartbeat {age:.0f}s ago)" if age is not None else ""))
-    if not rows:
-        return head + "\nno managed positions"
+    # Only what has an order working: entries (pending/entering) and exits. Positions just sitting OPEN
+    # with nothing working are listed by id at the end — /pos shows them.
+    working = [p for p in rows if p["state"] in (store.PENDING, store.ENTERING, store.EXITING)
+               or p["exit_mode"] or p["id"] in busy]
+    idle = [p for p in rows if p not in working]
     out = [head]
-    for p in rows:
+    if not working:
+        out.append("no entry or exit orders working")
+    for p in working:
         lg = store.legs(conn, p["id"])
         d = "S.Ast/L.HL" if p["direction"] > 0 else "L.Ast/S.HL"
         flags = [f"maker {p['maker']}", "stops" if p["stops"] else "no stops"] + (["auto-exit"] if p["auto_exit"] else [])
@@ -272,8 +277,13 @@ def cmd_orders(conn, rows: list[dict] | None = None, bstats_all: dict | None = N
         edge = f" edge {p['entry_edge_bps']:+.1f}bp" if p["entry_edge_bps"] is not None else ""
         out.append(f"#{p['id']} {p['key']} {d} {p['state']}{work}: Aster {lg['aster'].qty:+g} / HL {lg['hl'].qty:+g}"
                    f"{edge} · {', '.join(flags)}")
-        if p["state"] in (store.OPEN, store.EXITING):
+        if p["state"] == store.EXITING or p["exit_mode"]:
             out += exit_view(p, snap_rows.get(p["key"]), (bstats_all or {}).get(p["key"]))
+    if idle:
+        names = ", ".join(f"#{p['id']} {p['key']}" for p in idle)
+        out.append(f"open, nothing working: {names} (/pos)")
+    if not any(p["state"] == store.EXITING or p["exit_mode"] for p in working):
+        return "\n".join(out)
     out.append("edges in bp, + = in your favour (the units /exit passive's target uses). T/T = taker both ways; "
                "HLmk = rest on HL at its best bid/ask, take Aster. Entry + exit edge = the basis P&L.")
     return "\n".join(out)

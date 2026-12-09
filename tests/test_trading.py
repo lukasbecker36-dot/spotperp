@@ -141,9 +141,13 @@ def test_orders_shows_exit_target_edge_now_and_its_24h_range(tmp_path):
     assert "HLmk -5.0bp — +3.0bp to target" in out
     assert "exit edge 24h p10/50/90: T/T -8.0/-3.0/+2.0 · HLmk -6.0/-1.0/+4.0" in out
     # No exit working: say what watches it instead.
+    # Nothing working: not listed in /orders beyond its id.
     store.update(conn, pid, state=store.OPEN, exit_mode=None, exit_target_bps=None, auto_exit=1)
     out = tc.cmd_orders(conn, [row], {"AERO": st})
-    assert "no exit target set — the exit alert and /auto watch for the HLmk exit edge at its 24h p90 (+4.0bp)" in out
+    assert "no entry or exit orders working" in out and f"open, nothing working: #{pid} AERO (/pos)" in out
+    assert "exit edge" not in out
+    assert "no exit target set — the exit alert and /auto watch for the HLmk exit edge at its 24h p90 (+4.0bp)" \
+        in "\n".join(tc.exit_view(store.get(conn, pid), row, st))
 
 
 def test_fills_lists_every_fill_legs_and_edges(tmp_path):
