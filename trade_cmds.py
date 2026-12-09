@@ -17,7 +17,7 @@ import config
 import store
 
 TRADE_HELP = """— trading (live, the two arb sub-accounts) —
-/enter SYMBOL NOTIONAL [min_edge] [maker=hl|aster] [lev=N] [mins=N] [long|short] — maker entry: rest on the maker venue, hedge every fill with an IOC on the other. min_edge = basis edge floor in bp (+ = in your favour; default {floor:g}). maker defaults to the thinner book. Direction defaults to the funding gap's (long/short = the Aster side). New entries are ISOLATED margin on both legs at lev=N (default {lev}x). On a pair already held (OPEN) it ADDS NOTIONAL to that position, same direction, keeping its margin and leverage.
+/enter SYMBOL NOTIONAL [min_edge] [maker=hl|aster] [lev=N] [mins=N] [long|short] — maker entry: rest on the maker venue, hedge every fill with an IOC on the other. min_edge = basis edge floor in bp (+ = in your favour; default {floor:g}). maker defaults to hl (ENTRY_DEFAULT_MAKER), adds too; maker=aster to rest on Aster. Direction defaults to the funding gap's (long/short = the Aster side). New entries are ISOLATED margin on both legs at lev=N (default {lev}x). On a pair already held (OPEN) it ADDS NOTIONAL to that position, same direction, keeping its margin and leverage.
 /exit ID|SYMBOL now [qty] — taker close both legs (qty: coins or $500; omit = all)
 /exit ID|SYMBOL passive [target_bp] [qty] — maker close on the maker venue, hedged per fill; rests only while the exit edge ≥ target
 /cancel ID|SYMBOL — stop a working entry or exit
@@ -90,7 +90,7 @@ async def cmd_enter(conn, args: list[str], find_row, rows) -> str:
         direction = -1 if "long" in words else 1
     else:
         direction = row["direction"] or (1 if row["gap_now_h"] >= 0 else -1)
-    maker = kv.get("maker", "").lower() or ("aster" if row["aster_vol"] < row["hl_vol"] else "hl")
+    maker = kv.get("maker", "").lower() or config.ENTRY_DEFAULT_MAKER
     if maker not in ("hl", "aster"):
         return "maker must be hl or aster"
     floor = min_edge if min_edge is not None else config.ENTRY_DEFAULT_MIN_EDGE_BPS
@@ -111,7 +111,7 @@ async def cmd_enter(conn, args: list[str], find_row, rows) -> str:
         if cur + notional > config.MAX_POSITION_USD:
             return (f"adding ${notional:,.0f} would take #{held['id']} to ~${cur + notional:,.0f} a leg, over the "
                     f"cap ${config.MAX_POSITION_USD:,.0f} (MAX_POSITION_USD)")
-        add_maker = kv.get("maker", "").lower() or held["maker"]
+        add_maker = kv.get("maker", "").lower() or config.ENTRY_DEFAULT_MAKER
         if lev is not None:
             return (f"lev= can't change on an add: #{held['id']} keeps its margin mode and leverage (venues "
                     f"refuse a switch with a position open). Send it without lev=")
@@ -187,7 +187,7 @@ async def cmd_adopt(conn, args: list[str], find_row, rows) -> str:
     row = find_row(rows, pos[0])
     if row is None:
         return f"{pos[0]} isn't a pair listed on both venues"
-    maker = kv.get("maker", "").lower() or ("aster" if row["aster_vol"] < row["hl_vol"] else "hl")
+    maker = kv.get("maker", "").lower() or config.ENTRY_DEFAULT_MAKER
     res = await _queue_and_wait(conn, "adopt", **_pair_args(row), maker=maker, wait_s=15)
     return f"adopt {row['key']}: {res}"
 

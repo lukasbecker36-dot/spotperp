@@ -38,11 +38,11 @@ async def test_enter_queues_with_defaults(tmp_path, monkeypatch):
     out = await tc.cmd_enter(conn, ["aero", "300", "-2", "lev=2"], find_row, [ROW])
     a = json.loads(out.split(" ", 1)[0].rstrip(":"))
     assert a["direction"] == -1                      # today's gap negative -> long Aster / short HL
-    assert a["maker"] == "aster"                     # rest on the thinner book
+    assert a["maker"] == "hl"                        # HL by default, even with Aster the thinner book
     assert a["min_edge"] == -2.0 and a["leverage"] == 2 and a["notional"] == 300.0
-    out = await tc.cmd_enter(conn, ["AERO", "300", "maker=hl", "short"], find_row, [ROW])
+    out = await tc.cmd_enter(conn, ["AERO", "300", "maker=aster", "short"], find_row, [ROW])
     a = json.loads(out.split(" ", 1)[0].rstrip(":"))
-    assert a["maker"] == "hl" and a["direction"] == 1 and a["min_edge"] is None
+    assert a["maker"] == "aster" and a["direction"] == 1 and a["min_edge"] is None
     assert "cap" in await tc.cmd_enter(conn, ["AERO", str(config.MAX_POSITION_USD + 1)], find_row, [ROW])
 
 

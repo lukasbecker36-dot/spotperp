@@ -66,6 +66,9 @@ ENTRY_MARGIN_MODE = os.environ.get("ENTRY_MARGIN_MODE", "isolated").strip().lowe
 # Leverage for a new ISOLATED entry when /enter gives no lev=N. Isolated liquidation sits about 1/leverage
 # away, so inheriting a venue's 10-20x default would leave each leg 5-10% from liquidation.
 ENTRY_DEFAULT_LEVERAGE = int(_f("ENTRY_DEFAULT_LEVERAGE", 3))
+# Venue to rest on when /enter (and adds, /adopt) don't say maker=. HL leads price, so a resting HL order
+# fills when HL moves and is hedged against a still-stale Aster; resting on Aster gets picked off.
+ENTRY_DEFAULT_MAKER = os.environ.get("ENTRY_DEFAULT_MAKER", "hl").lower()
 MAX_HEDGE_SLIP_BPS = _f("MAX_HEDGE_SLIP_BPS", 50)          # never cap a hedge further than this past the touch
 MIN_HEDGE_NOTIONAL_USD = _f("MIN_HEDGE_NOTIONAL_USD", 11)  # HL rejects orders under $10: batch small fills
 UNWIND_SLIP_BPS = _f("UNWIND_SLIP_BPS", 50)
