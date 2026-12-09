@@ -82,6 +82,10 @@ FUNDING_HISTORY_MIN_VOLUME_USD = float(os.environ.get("FUNDING_HISTORY_MIN_VOLUM
 # less the round trip. Backtest 8 Dec 2026 (51 liquid pairs, 30d): holding while the gap lasts made
 # -6..+10%/yr on capital at 15-25bp round trips, carried by a handful of names (ASTER, SOPH, XMR, WLFI).
 FUNDING_HOLD_HOURS = float(os.environ.get("FUNDING_HOLD_HOURS", "168"))
+# /screen's score: bp from entering NOW and holding this long — the basis you lock in at entry plus the
+# pair's typical good exit (24h p90 of its exit edge), less round-trip fees, plus the funding carry over
+# the hold. The basis is a one-off, funding a stream: they only compare over a stated horizon.
+SCREEN_SCORE_HOLD_HOURS = float(os.environ.get("SCREEN_SCORE_HOLD_HOURS", "24"))
 FUNDING_ALERT_MIN_APR = float(os.environ.get("FUNDING_ALERT_MIN_APR", "0.25"))
 FUNDING_ALERT_MIN_VOLUME_USD = float(os.environ.get("FUNDING_ALERT_MIN_VOLUME_USD", "500000"))
 FUNDING_ALERT_SUSTAIN_SECONDS = float(os.environ.get("FUNDING_ALERT_SUSTAIN_SECONDS", "900"))

@@ -77,6 +77,14 @@ def _snapshot() -> tuple[dict | None, float]:
     return snap, (time.time() * 1000 - snap.get("ts_ms", 0)) / 1000
 
 
+def _basis_stats() -> dict:
+    """{pair key: basis percentiles} from the engine's BASIS_STATS_FILE ({} if not written yet)."""
+    try:
+        return json.loads(config.BASIS_STATS_FILE.read_text()).get("pairs") or {}
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
 def find_row(rows: list[dict], query: str) -> dict | None:
     q = query.strip()
     qu = q.upper()
@@ -223,7 +231,7 @@ class ControlBot:
         nums = [a for a in args if a.isdigit()]
         n = int(nums[0]) if nums else 15
         s = snap.get("settings") or fa.load_settings()
-        out = fa.format_board(snap["rows"], n, age, s["min_apr"], show_all)
+        out = fa.format_board(snap["rows"], n, age, s["min_apr"], show_all, _basis_stats())
         if snap.get("history_pairs", 0) == 0:
             out += "\n(24h/3d/7d history still loading — the first pass takes a few minutes)"
         return out
@@ -237,10 +245,7 @@ class ControlBot:
         r = find_row(snap["rows"], args[0])
         if r is None:
             return f"{args[0]} isn't listed on both venues (or has no live book on one of them)"
-        try:
-            bstats = (json.loads(config.BASIS_STATS_FILE.read_text()).get("pairs") or {}).get(r["key"])
-        except (FileNotFoundError, ValueError):
-            bstats = None
+        bstats = _basis_stats().get(r["key"])
         return fa.format_pair(r, age, await self._books(r), bstats)
 
     async def _books(self, r: dict) -> dict | None:

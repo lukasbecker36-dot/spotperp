@@ -142,7 +142,8 @@ def test_unscored_pair_shows_todays_gap_not_a_costs_only_net():
     held = abs(d["gap_now_h"]) * 168 * 1e4 - d["cost_bps"]
     assert f"{held:+.0f}bp" in out
     board = fa.format_board([d], 15, 5, 0.25, show_all=True)
-    assert "—" in board.splitlines()[3]
+    line = board.splitlines()[3]
+    assert line.startswith("XYZ") and "no gap" in line and "+0%" in line      # no carry counted
 
 
 def test_oi_capped_pair_is_hidden_and_never_alerts():
@@ -219,3 +220,46 @@ def test_time_to_profit():
     assert fa.time_to_profit(-14.0, 16.0, 0.0001, -1) == "never"          # funding runs against the trade
     assert fa.time_to_profit(20.0, 16.0, 0.0001, 1) == "now"              # basis alone covers the fees
     assert fa.time_to_profit(0.0, 48.0, 0.00001, 1) == "20.0d"            # 48bp at 0.1bp/h = 480h
+
+
+
+def _scored_row(entry_basis_bps: float, carry_apr: float):
+    """A short-Aster row (d=+1) whose Aster bid sits `entry_basis_bps` over HL mid: entry edge = that."""
+    r = _row().to_dict()
+    r.update(direction=1, est_gap_h=carry_apr / 8760, hl_mid=100.0, hl_bid=99.99, hl_ask=100.01,
+             aster_bid=100.0 * (1 + entry_basis_bps / 1e4), aster_ask=100.0 * (1 + entry_basis_bps / 1e4) + 0.01,
+             alertable=True, why_not="")
+    return r
+
+
+def test_screen_score_counts_entry_basis_good_exit_fees_and_carry(monkeypatch):
+    monkeypatch.setattr(config, "SCREEN_SCORE_HOLD_HOURS", 24.0)
+    r = _scored_row(8.0, 0.876)                         # +8bp entry edge; 0.876/yr = 1bp/h carry
+    # 24h basis history (aa_hm = the short-Aster EXIT series): exit edge = -basis
+    st = {"ab_hm": {"24h": [-2.0, 1.0, 6.0]}, "aa_hm": {"24h": [-5.0, 0.0, 3.0]}}
+    sc = fa.screen_score(r, st)
+    assert sc["entry_now"] == pytest.approx(8.0, abs=0.01)
+    assert (sc["entry_p10"], sc["entry_p90"]) == (-2.0, 6.0)
+    assert sc["exit_p90"] == pytest.approx(5.0)          # exit edge = -basis: its p90 is -(-5)
+    assert sc["carry"] == pytest.approx(24.0, abs=0.01)
+    assert sc["score"] == pytest.approx(8.0 + 5.0 - sc["fees"] + 24.0, abs=0.05)
+    # No history: the exit edge NOW stands in, and the board marks it.
+    assert not fa.screen_score(r, None)["history"]
+
+
+def test_screen_ranks_by_score_not_by_funding_alone():
+    rich_basis = _scored_row(30.0, 0.2)                 # small carry, but a rich entry
+    rich_basis["key"] = "RICH"
+    carry_only = _scored_row(-10.0, 0.5)                # bigger carry, entering at a bad basis
+    carry_only["key"] = "CARRY"
+    # Both pairs' basis normally sits near 0: a +30bp entry is a dislocation worth capturing.
+    normal = {"ab_hm": {"24h": [-3.0, 0.0, 3.0]}, "aa_hm": {"24h": [-3.0, 0.0, 3.0]}}
+    board = fa.format_board([carry_only, rich_basis], 15, 5, 0.25,
+                            bstats_all={"RICH": normal, "CARRY": normal})
+    rows = [l.split()[0] for l in board.splitlines()[3:5]]
+    assert rows == ["RICH", "CARRY"]
+    # Without history the exit edge NOW stands in (~ minus the entry edge), so a rich entry gets no
+    # credit until the pair's history says the basis normally sits elsewhere — and the row is marked.
+    bare = fa.format_board([rich_basis], 15, 5, 0.25)
+    assert "?" in bare.splitlines()[3]
+    assert fa.screen_score(rich_basis, None)["score"] < fa.screen_score(rich_basis, normal)["score"]

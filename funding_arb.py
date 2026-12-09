@@ -326,24 +326,85 @@ def format_faded(r: Row, prev: dict, now_ms: int) -> str:
             f"3d {apr(r.gap_3d_h)}.")
 
 
-def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_all: bool = False) -> str:
-    """rows: Row dicts from the snapshot, best net first."""
+def screen_score(r: dict, bstats: dict | None, hold_h: float | None = None) -> dict | None:
+    """The /screen score for a snapshot row, in bp, for entering NOW and holding `hold_h`:
+
+        entry edge now + exit edge 24h p90 - round-trip fees + carry x hold
+
+    Edges are the HL-maker series (rest on HL, take Aster; + = in your favour), as /pair shows them. The
+    24h p90 of the exit edge is the pair's good exit — where a patient exit has actually reached in the
+    last day (the spot-perp board's lo24). Without basis history it falls back to the exit edge now and
+    the row is marked. Carry is the conservative estimated gap (smallest of now/24h/3d, only if all agree).
+    Rows with no consistent gap score on today's direction with zero carry. None if there are no prices."""
+    hold_h = config.SCREEN_SCORE_HOLD_HOURS if hold_h is None else hold_h
+    d = r["direction"] or (1 if r["gap_now_h"] >= 0 else -1)
+    q = basis.quad(r.get("aster_bid", 0), r.get("aster_ask", 0), r.get("hl_bid", 0), r.get("hl_ask", 0),
+                   r.get("hl_mid", 0))
+    if q is None:
+        return None
+    lg = basis.legs(d)
+    entry_now = basis.edge(q[lg["enter_mk"]], "enter", d)
+    exit_now = basis.edge(q[lg["exit_mk"]], "exit", d)
+    st = bstats or {}
+    ent = basis.edge_pcts((st.get(lg["enter_mk"]) or {}).get("24h"), "enter_mk", d)
+    ext = basis.edge_pcts((st.get(lg["exit_mk"]) or {}).get("24h"), "exit_mk", d)
+    exit_ref = ext[2] if ext else exit_now
+    kind = r.get("kind", "coin")
+    fees = 2 * (taker_fee_aster(kind) + maker_fee_hl(kind)) * 1e4
+    carry_h = r["est_gap_h"] * d if r["direction"] else 0.0
+    carry = carry_h * hold_h * 1e4
+    return {"direction": d, "entry_now": entry_now, "entry_p10": ent[0] if ent else None,
+            "entry_p90": ent[2] if ent else None, "exit_now": exit_now, "exit_p90": ext[2] if ext else None,
+            "exit_ref": exit_ref, "fees": fees, "carry_h": carry_h, "carry": carry,
+            "score": entry_now + exit_ref - fees + carry, "history": bool(ext)}
+
+
+def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_all: bool = False,
+                 bstats_all: dict | None = None) -> str:
+    """rows: Row dicts from the snapshot. Ranked by screen_score (best first)."""
     capped = sorted(r["key"] for r in rows if r.get("hl_oi_capped"))
     rows = [r for r in rows if not r.get("hl_oi_capped")]           # HL won't take new positions: untradeable
     pick = rows if show_all else [r for r in rows if r["direction"] != 0]
-    pick = pick[:n]
-    hidden = [f"hidden, HL open interest at cap: {', '.join(capped)}"] if capped else []
-    if not pick:
-        return "\n".join([f"no pair with a consistent funding gap right now ({age_s:.0f}s old)"] + hidden)
-    lines = [f"HL vs Aster funding gaps, %/yr (Aster minus HL; + = short Aster). {age_s:.0f}s old",
-             f"net = est. gap over {config.FUNDING_HOLD_HOURS / 24:.0f}d less round-trip costs; alert at {min_apr:.0%}",
-             f"{'pair':<12}{'dir':<11}{'now':>6}{'24h':>6}{'3d':>6}{'7d':>6}{'net':>6}  flag"]
+    scored = []
     for r in pick:
-        flag = "ALERT" if r["alertable"] else r["why_not"][:22]
-        lines.append(f"{r['key'][:11]:<12}{short_dir(r['direction']):<11}{apr(r['gap_now_h']):>6}{apr(r['gap_24h_h']):>6}"
-                     f"{apr(r['gap_3d_h']):>6}{apr(r['gap_7d_h']):>6}{(format(r['net_apr'], '+.0%') if r['direction'] else '—'):>6}  {flag}")
-    lines.append("/pair SYM for detail · /screen all for every pair")
+        sc = screen_score(r, (bstats_all or {}).get(r["key"]))
+        if sc is not None:
+            scored.append((sc, r))
+    scored.sort(key=lambda x: x[0]["score"], reverse=True)
+    scored = scored[:n]
+    hidden = [f"hidden, HL open interest at cap: {', '.join(capped)}"] if capped else []
+    if not scored:
+        return "\n".join([f"no pair with a consistent funding gap right now ({age_s:.0f}s old)"] + hidden)
+    hold = config.SCREEN_SCORE_HOLD_HOURS
+    lines = [f"funding-arb screen ({age_s:.0f}s old) — score = bp from entering now and holding {hold:g}h",
+             f"{'pair':<10}{'dir':<11}{'score':>6}{'entry':>6}{'24h ent':>10}{'exitP90':>8}{'carry':>6}"
+             f"{'vol':>6}  flag",
+             "-" * 70]
+    for sc, r in scored:
+        rng = (f"{_b(sc['entry_p10'])}/{_b(sc['entry_p90'])}" if sc["entry_p10"] is not None else "-")
+        ex = _b(sc["exit_p90"]) if sc["history"] else f"{_b(sc['exit_now'])}?"
+        flag = "ALERT" if r["alertable"] else ("no gap" if not r["direction"] else r["why_not"][:16])
+        lines.append(f"{r['key'][:9]:<10}{short_dir(sc['direction']):<11}{sc['score']:>+6.0f}{_b(sc['entry_now']):>6}"
+                     f"{rng:>10}{ex:>8}{apr(sc['carry_h']):>6}{_usd_short(min(r['aster_vol'], r['hl_vol'])):>6}  "
+                     f"{flag}")
+    lines += [
+        "-" * 70,
+        f"score = entry edge now + exit edge 24h p90 - round-trip fees + carry x {hold:g}h, in bp. The basis "
+        "is a ONE-OFF you capture once; funding is a STREAM.",
+        "Edges are HL-maker (rest on HL, take Aster), + = in your favour. entry = edge if you enter now; "
+        "24h ent = that edge's 24h p10/p90 — entry near its p90 is the rich end, a good moment; near p10 "
+        "you are entering at the cheap end.",
+        "exitP90 = the exit edge's 24h p90: where a patient exit has reached in the last day ('?' = no "
+        "history yet, so the exit edge now). carry = the conservative gap (smallest of now/24h/3d, only if "
+        f"all agree), %/yr in your favour. vol = the thinner venue's 24h volume. flag = the funding alert "
+        f"(net over {config.FUNDING_HOLD_HOURS / 24:.0f}d at {min_apr:.0%}/yr).",
+        "/pair SYM for detail · /screen all for every pair",
+    ]
     return "\n".join(lines + hidden)
+
+
+def _usd_short(x: float) -> str:
+    return f"{x / 1e6:.1f}M" if x >= 1e6 else f"{x / 1e3:.0f}k" if x >= 1e3 else f"{x:.0f}"
 
 
 def _net_line(r: dict) -> str:
