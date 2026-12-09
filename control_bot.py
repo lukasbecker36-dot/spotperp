@@ -198,7 +198,8 @@ class ControlBot:
         if command == "flatten":
             return await tc.cmd_flatten(self._tconn(), args)
         if command == "orders":
-            return tc.cmd_orders(self._tconn())
+            snap, _ = _snapshot()
+            return tc.cmd_orders(self._tconn(), (snap or {}).get("rows") or [], _basis_stats())
         if command == "trades":
             return tc.cmd_trades(self._tconn(), args)
         if command == "balance":
@@ -465,7 +466,8 @@ class ControlBot:
         except (FileNotFoundError, json.JSONDecodeError, KeyError):
             engine = "engine: NO HEARTBEAT (not running?)"
         result = await self._run(["systemctl", "is-active", ENGINE_SERVICE])
-        return (f"{engine}\nservice: {result.stdout.strip() or 'unknown'}\n{tc.cmd_orders(self._tconn())}\n\n"
+        orders = tc.cmd_orders(self._tconn(), (_snapshot()[0] or {}).get("rows") or [], _basis_stats())
+        return (f"{engine}\nservice: {result.stdout.strip() or 'unknown'}\n{orders}\n\n"
                 f"{self._cmd_alert([])}")
 
     async def _cmd_log(self, args: list[str]) -> str:

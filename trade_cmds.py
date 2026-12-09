@@ -11,6 +11,7 @@ import asyncio
 import json
 import time
 
+import basis
 import config
 import store
 
@@ -191,7 +192,50 @@ async def cmd_flatten(conn, args: list[str]) -> str:
     return await _queue_and_wait(conn, "flatten", wait_s=10)
 
 
-def cmd_orders(conn) -> str:
+def _b(x: float | None) -> str:
+    return "-" if x is None else f"{x:+.1f}"
+
+
+def exit_view(p, row: dict | None, bstats: dict | None) -> list[str]:
+    """Where a position's exit stands, as EDGE (+ = in your favour, same as /exit passive's target): the
+    target, the exit edge now (taker both ways and HL maker, from the engine's last scan), and its 24h
+    p10/p50/p90 — so you can see how far off the target is and whether it is a level the pair reaches."""
+    d = p["direction"]
+    lg = basis.legs(d)
+    q = basis.quad((row or {}).get("aster_bid", 0), (row or {}).get("aster_ask", 0), (row or {}).get("hl_bid", 0),
+                   (row or {}).get("hl_ask", 0), (row or {}).get("hl_mid", 0)) if row else None
+    now = {k: basis.edge(q[lg[k]], k, d) for k in ("exit_tt", "exit_mk")} if q else {}
+    pcs = {k: basis.edge_pcts(((bstats or {}).get(lg[k]) or {}).get("24h"), k, d) for k in ("exit_tt", "exit_mk")}
+    # The series that matches how this position exits: HL maker if it rests on HL, else taker both ways
+    # (an Aster-maker exit fills a little better than T/T; there is no Aster-maker history).
+    k = "exit_mk" if p["maker"] == "hl" else "exit_tt"
+    name = "HLmk" if k == "exit_mk" else "T/T"
+    if p["exit_mode"] == "passive":
+        tgt = p["exit_target_bps"]
+        target_line = (f"exit target {_b(tgt)}bp (passive exit working)" if tgt is not None
+                       else "passive exit working at any edge")
+    elif p["exit_mode"] == "now":
+        tgt, target_line = None, "closing now (taker)"
+    else:
+        p90 = (pcs[k] or [None] * 3)[2]
+        tgt = None
+        target_line = ("no exit target set — the exit alert" + (" and /auto" if p["auto_exit"] else "")
+                       + f" watch for the {name} exit edge at its 24h p90 ({_b(p90)}bp)")
+    out = [f"  {target_line}"]
+    if now:
+        gap = f" — {tgt - now[k]:+.1f}bp to target" if tgt is not None else ""
+        out.append(f"  exit edge now: T/T {_b(now['exit_tt'])} · HLmk {_b(now['exit_mk'])}bp{gap}")
+    else:
+        out.append("  exit edge now: no prices (engine snapshot missing)")
+    rng = [f"{lbl} " + ("/".join(_b(x) for x in pcs[key]) if pcs[key] else "-")
+           for lbl, key in (("T/T", "exit_tt"), ("HLmk", "exit_mk"))]
+    out.append(f"  exit edge 24h p10/50/90: {' · '.join(rng)}")
+    return out
+
+
+def cmd_orders(conn, rows: list[dict] | None = None, bstats_all: dict | None = None) -> str:
+    """rows: the engine's snapshot rows (prices); bstats_all: basis percentiles per pair."""
+    snap_rows = {r["key"]: r for r in (rows or [])}
     rows = store.active(conn)
     try:
         hb = json.loads(config.TRADER_HEARTBEAT_FILE.read_text())
@@ -211,6 +255,10 @@ def cmd_orders(conn) -> str:
         edge = f" edge {p['entry_edge_bps']:+.1f}bp" if p["entry_edge_bps"] is not None else ""
         out.append(f"#{p['id']} {p['key']} {d} {p['state']}{work}: Aster {lg['aster'].qty:+g} / HL {lg['hl'].qty:+g}"
                    f"{edge} · {', '.join(flags)}")
+        if p["state"] in (store.OPEN, store.EXITING):
+            out += exit_view(p, snap_rows.get(p["key"]), (bstats_all or {}).get(p["key"]))
+    out.append("edges in bp, + = in your favour (the units /exit passive's target uses). T/T = taker both ways; "
+               "HLmk = rest on HL, take Aster (at HL mid: conservative). Entry + exit edge = the basis P&L.")
     return "\n".join(out)
 
 

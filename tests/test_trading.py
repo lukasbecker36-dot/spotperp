@@ -123,3 +123,24 @@ async def test_trader_add_runs_an_entry_sized_to_the_addition(tmp_path):
     assert row["maker"] == "hl" and row["min_edge_bps"] is None        # this add's floor (default)
     store.update(conn, pid, state=store.EXITING)
     assert "not OPEN" in await t.run_command("add", {"pid": pid, "notional": 1.0})
+
+
+def test_orders_shows_exit_target_edge_now_and_its_24h_range(tmp_path):
+    conn = store.connect(tmp_path / "t.db")
+    pid = store.create(conn, key="AERO", aster_symbol="AEROUSDT", hl_coin="AERO", kind="coin", direction=1,
+                       maker="hl", state=store.EXITING, target_notional=300.0, entry_edge_bps=6.0,
+                       exit_mode="passive", exit_target_bps=-2.0)
+    store.record_fill(conn, pid, "aster", "entry", -1000.0, 0.31, 0.0, False, None)
+    store.record_fill(conn, pid, "hl", "entry", 1000.0, 0.31, 0.0, True, None)
+    # short Aster exits buy Aster ask / sell HL: exit edge = -(Aster ask / HL px - 1); here -5bp at HL mid
+    row = {"key": "AERO", "aster_bid": 0.31, "aster_ask": 0.31 * 1.0005, "hl_bid": 0.3099, "hl_ask": 0.3101,
+           "hl_mid": 0.31}
+    st = {"aa_hm": {"24h": [-4.0, 1.0, 6.0]}, "aa_hb": {"24h": [-2.0, 3.0, 8.0]}}
+    out = tc.cmd_orders(conn, [row], {"AERO": st})
+    assert "exit target -2.0bp (passive exit working)" in out
+    assert "HLmk -5.0bp — +3.0bp to target" in out
+    assert "exit edge 24h p10/50/90: T/T -8.0/-3.0/+2.0 · HLmk -6.0/-1.0/+4.0" in out
+    # No exit working: say what watches it instead.
+    store.update(conn, pid, state=store.OPEN, exit_mode=None, exit_target_bps=None, auto_exit=1)
+    out = tc.cmd_orders(conn, [row], {"AERO": st})
+    assert "no exit target set — the exit alert and /auto watch for the HLmk exit edge at its 24h p90 (+4.0bp)" in out
