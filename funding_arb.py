@@ -109,6 +109,7 @@ class Row:
     hl_bid: float = 0.0           # HL impact prices: what a taker order of HL's impact size fills at
     hl_ask: float = 0.0
     hl_mid: float = 0.0           # HL touch mid: where an HL maker order rests (conservatively)
+    hl_oi_capped: bool = False    # HL open interest at its cap: HL refuses new positions, so untradeable
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -206,6 +207,8 @@ def why_not(r: Row, min_apr: float | None = None, min_vol: float | None = None) 
     """'' if the row clears the alert bar, else the first reason it doesn't."""
     min_apr = config.FUNDING_ALERT_MIN_APR if min_apr is None else min_apr
     min_vol = config.FUNDING_ALERT_MIN_VOLUME_USD if min_vol is None else min_vol
+    if r.hl_oi_capped:
+        return "HL open interest at cap"
     if r.gap_24h_h is None or r.gap_3d_h is None:
         return "no funding history yet"
     if r.direction == 0:
@@ -325,10 +328,13 @@ def format_faded(r: Row, prev: dict, now_ms: int) -> str:
 
 def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_all: bool = False) -> str:
     """rows: Row dicts from the snapshot, best net first."""
+    capped = sorted(r["key"] for r in rows if r.get("hl_oi_capped"))
+    rows = [r for r in rows if not r.get("hl_oi_capped")]           # HL won't take new positions: untradeable
     pick = rows if show_all else [r for r in rows if r["direction"] != 0]
     pick = pick[:n]
+    hidden = [f"hidden, HL open interest at cap: {', '.join(capped)}"] if capped else []
     if not pick:
-        return f"no pair with a consistent funding gap right now ({age_s:.0f}s old)"
+        return "\n".join([f"no pair with a consistent funding gap right now ({age_s:.0f}s old)"] + hidden)
     lines = [f"HL vs Aster funding gaps, %/yr (Aster minus HL; + = short Aster). {age_s:.0f}s old",
              f"net = est. gap over {config.FUNDING_HOLD_HOURS / 24:.0f}d less round-trip costs; alert at {min_apr:.0%}",
              f"{'pair':<12}{'dir':<11}{'now':>6}{'24h':>6}{'3d':>6}{'7d':>6}{'net':>6}  flag"]
@@ -337,7 +343,7 @@ def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_al
         lines.append(f"{r['key'][:11]:<12}{short_dir(r['direction']):<11}{apr(r['gap_now_h']):>6}{apr(r['gap_24h_h']):>6}"
                      f"{apr(r['gap_3d_h']):>6}{apr(r['gap_7d_h']):>6}{(format(r['net_apr'], '+.0%') if r['direction'] else '—'):>6}  {flag}")
     lines.append("/pair SYM for detail · /screen all for every pair")
-    return "\n".join(lines)
+    return "\n".join(lines + hidden)
 
 
 def _net_line(r: dict) -> str:

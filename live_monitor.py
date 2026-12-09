@@ -26,6 +26,7 @@ from venues import Aster, Hyperliquid, VenueError
 
 log = logging.getLogger("live_monitor")
 VOLUME_REFRESH_SECONDS = 300
+OI_CAP_REFRESH_SECONDS = 300                     # HL open-interest-cap list (weight 20 per dex)
 HISTORY_DAYS = 8
 BASIS_STATS_SECONDS = 600
 HL_HISTORY_PAUSE_S = 10.0         # ~6 HL calls/min: the per-IP budget is shared with ~15 other HL bots here
@@ -53,6 +54,8 @@ class Engine:
         self.aster_hist: dict[str, list[tuple[int, float]]] = {}
         self.hl_hist: dict[str, list[tuple[int, float]]] = {}
         self.rows: list[fa.Row] = []
+        self.hl_capped: set[str] = set()                 # HL coins at their open-interest cap
+        self.capped_ms = 0
         try:                                             # saved history: a restart only fetches what's new
             saved = json.loads(config.FUNDING_HISTORY_FILE.read_text())
             self.aster_hist = {k: [tuple(x) for x in v] for k, v in saved.get("aster", {}).items()}
@@ -112,6 +115,17 @@ class Engine:
             for m in await self.hl.markets(dex):
                 mkts[m["name"]] = m
         self.hl_mkts = mkts
+        if now - self.capped_ms > OI_CAP_REFRESH_SECONDS * 1000:
+            try:
+                capped: set[str] = set()
+                for dex in config.HL_DEXES:
+                    got = await self.hl.info({"type": "perpsAtOpenInterestCap", **({"dex": dex} if dex else {})})
+                    capped.update(c for c in (got or []) if isinstance(c, str))
+                if capped != self.hl_capped:
+                    log.info("HL open interest at cap: %s", sorted(capped))
+                self.hl_capped, self.capped_ms = capped, now
+            except Exception as e:                       # keep the last list; retry next scan
+                log.warning("HL OI-cap list failed: %s", e)
         rows = []
         for p in self.pairs:
             pr, bk, m = prem.get(p.aster_symbol), books.get(p.aster_symbol), mkts.get(p.hl_coin)
@@ -123,6 +137,7 @@ class Engine:
                 hl_bid=m["bid"], hl_ask=m["ask"], aster_vol=self.aster_vol.get(p.aster_symbol, 0.0),
                 hl_vol=m["vol"], aster_hist=self.aster_hist.get(p.aster_symbol),
                 hl_hist=self.hl_hist.get(p.hl_coin), now_ms=now, hl_mid=m.get("mid")))
+            rows[-1].hl_oi_capped = p.hl_coin in self.hl_capped
         settings = fa.load_settings()
         for r in rows:                                   # judged with the operator's /alert settings
             r.why_not = fa.why_not(r, settings["min_apr"], settings["min_vol"])

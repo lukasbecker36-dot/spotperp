@@ -145,6 +145,16 @@ def test_unscored_pair_shows_todays_gap_not_a_costs_only_net():
     assert "—" in board.splitlines()[3]
 
 
+def test_oi_capped_pair_is_hidden_and_never_alerts():
+    r = _row(aster_rate=-0.0002, hl_rate=0.0000125, interval=4.0)
+    r.hl_oi_capped = True
+    assert fa.why_not(r) == "HL open interest at cap"
+    d = r.to_dict()
+    board = fa.format_board([d], 15, 5, 0.25, show_all=True)
+    assert f"hidden, HL open interest at cap: {d['key']}" in board
+    assert not any(l.startswith(d["key"][:11] + " ") for l in board.splitlines()[3:-1])
+
+
 async def test_history_extends_incrementally_and_trims_to_the_window():
     import live_monitor
     calls = []
