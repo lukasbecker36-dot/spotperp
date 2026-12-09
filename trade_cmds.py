@@ -92,8 +92,9 @@ async def cmd_enter(conn, args: list[str], find_row, rows) -> str:
     if maker not in ("hl", "aster"):
         return "maker must be hl or aster"
     for q in store.active(conn):
-        if q["aster_symbol"] == row["aster_symbol"] and q["state"] in (store.PENDING, store.ENTERING, store.EXITING):
-            return f"{row['key']} already has a working entry/exit (#{q['id']})"
+        if q["aster_symbol"] == row["aster_symbol"]:
+            return (f"{row['key']} is already managed as #{q['id']} ({q['state']}); adding to a position isn't "
+                    f"supported yet: /exit it first, or enter a different pair")
     a = dict(_pair_args(row), direction=direction, maker=maker, notional=notional, min_edge=min_edge,
              leverage=int(kv["lev"]) if "lev" in kv else None, minutes=float(kv["mins"]) if "mins" in kv else None)
     res = await _queue_and_wait(conn, "enter", **a)

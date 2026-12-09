@@ -65,3 +65,11 @@ async def test_hl_order_state_from_stream_only_when_stream_saw_it():
     assert h._from_feed("3") is None and h._from_feed("9") is None
     Feed.hl_ws_since = 0.0                                            # stream down: never trust it
     assert h._from_feed("1") is None
+
+
+async def test_enter_refuses_a_pair_already_managed(tmp_path, monkeypatch):
+    conn = store.connect(tmp_path / "t.db")
+    monkeypatch.setattr(tc, "_queue_and_wait", _fake_queue)
+    store.create(conn, key="AERO", aster_symbol="AEROUSDT", hl_coin="AERO", kind="coin", direction=-1,
+                 maker="aster", state=store.OPEN, target_notional=500.0)
+    assert "already managed" in await tc.cmd_enter(conn, ["AERO", "100"], find_row, [ROW])
