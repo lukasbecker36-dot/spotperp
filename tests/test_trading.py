@@ -233,3 +233,21 @@ def test_exit_alert_needs_the_opportunity_to_hold():
     assert s(120) and s(150)                              # held 2 minutes: alert
     assert not s(180, ok=False)                           # gone for one pass: clock restarts
     assert not s(210) and not s(300) and s(330)
+
+
+def test_orders_shows_working_entry_floor_and_edge_now(tmp_path):
+    conn = store.connect(tmp_path / "t.db")
+    pid = store.create(conn, key="AERO", aster_symbol="AEROUSDT", hl_coin="AERO", kind="coin", direction=1,
+                       maker="hl", state=store.ENTERING, target_notional=300.0, min_edge_bps=4.0)
+    # short Aster entry: sell Aster bid, buy HL. HL maker at HL best bid 0.3099: (0.31/0.3099-1) = +3.2bp
+    row = {"key": "AERO", "aster_bid": 0.31, "aster_ask": 0.3102, "hl_bid": 0.3099, "hl_ask": 0.3101,
+           "hl_mid": 0.31, "hl_tbid": 0.3099, "hl_task": 0.3101}
+    st = {"ab_hm": {"24h": [-4.0, 1.0, 6.0]}, "ab_ha": {"24h": [-9.0, -3.0, 2.0]}}
+    out = tc.cmd_orders(conn, [row], {"AERO": st})
+    assert "entry floor +4.0bp" in out
+    assert "entry edge now: HLmk +3.2 · T/T -3.2bp — -0.8bp vs floor (waiting)" in out
+    assert "entry edge 24h p10/50/90: HLmk -4.0/+1.0/+6.0 · T/T -9.0/-3.0/+2.0 (HLmk at HL mid" in out
+    store.update(conn, pid, maker="aster")
+    out = tc.cmd_orders(conn, [row], {"AERO": st})
+    # Aster maker: sell at Aster ask 0.3102, buy HL best ask 0.3101: +3.2bp; no Aster-maker history yet
+    assert "entry edge now: Astmk +3.2 · T/T -3.2bp" in out and "Astmk - · T/T" in out

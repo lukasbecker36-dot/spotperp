@@ -209,15 +209,54 @@ def _b(x: float | None) -> str:
     return "-" if x is None else f"{x:+.1f}"
 
 
+def _quad(row: dict | None):
+    if not row:
+        return None
+    g = lambda k: row.get(k, 0)                         # noqa: E731
+    return basis.quad(g("aster_bid"), g("aster_ask"), g("hl_bid"), g("hl_ask"), g("hl_mid"), g("hl_tbid"),
+                      g("hl_task"))
+
+
+def entry_view(p, row: dict | None, bstats: dict | None) -> list[str]:
+    """A working entry: its floor (the edge every hedged clip must clear), the entry edge now on the route
+    it rests on and taking both ways, and that route's 24h p10/p50/p90 — how far off the floor is now and
+    whether the pair gets there."""
+    d = p["direction"]
+    lg = basis.legs(d)
+    floor = p["min_edge_bps"] if p["min_edge_bps"] is not None else config.ENTRY_DEFAULT_MIN_EDGE_BPS
+    q = _quad(row)
+    if p["maker"] == "aster":
+        name = "Astmk"
+        v = q.get(lg["enter_am"], basis.NAN) if q else basis.NAN
+        mk_now = basis.edge(v, "enter", d) if v == v else None
+        mk_pc, mk_how = basis.aster_maker_pcts(bstats, d, "enter"), "touch"
+    else:
+        name = "HLmk"
+        mk_now = basis.maker_now(q, d, "enter")[0]
+        mk_pc, mk_how = basis.maker_pcts(bstats, d, "enter")
+    tt_now = basis.edge(q[lg["enter_tt"]], "enter", d) if q else None
+    tt_pc = basis.edge_pcts(((bstats or {}).get(lg["enter_tt"]) or {}).get("24h"), "enter_tt", d)
+    out = [f"  entry floor {_b(floor)}bp (each hedged clip must clear it; resting on {p['maker'].upper()})"]
+    if q:
+        gap = (f" — {mk_now - floor:+.1f}bp vs floor" + (" ✅ fills hedge" if mk_now >= floor else " (waiting)")
+               if mk_now is not None else "")
+        out.append(f"  entry edge now: {name} {_b(mk_now)} · T/T {_b(tt_now)}bp{gap}")
+    else:
+        out.append("  entry edge now: no prices (engine snapshot missing)")
+    rng = [f"{name} " + ("/".join(_b(x) for x in mk_pc) if mk_pc else "-"),
+           "T/T " + ("/".join(_b(x) for x in tt_pc) if tt_pc else "-")]
+    out.append(f"  entry edge 24h p10/50/90: {' · '.join(rng)}"
+               + (" (HLmk at HL mid: best bid/ask history still building)" if mk_how == "mid" else ""))
+    return out
+
+
 def exit_view(p, row: dict | None, bstats: dict | None) -> list[str]:
     """Where a position's exit stands, as EDGE (+ = in your favour, same as /exit passive's target): the
     target, the exit edge now (taker both ways and HL maker, from the engine's last scan), and its 24h
     p10/p50/p90 — so you can see how far off the target is and whether it is a level the pair reaches."""
     d = p["direction"]
     lg = basis.legs(d)
-    q = basis.quad((row or {}).get("aster_bid", 0), (row or {}).get("aster_ask", 0), (row or {}).get("hl_bid", 0),
-                   (row or {}).get("hl_ask", 0), (row or {}).get("hl_mid", 0), (row or {}).get("hl_tbid", 0),
-                   (row or {}).get("hl_task", 0)) if row else None
+    q = _quad(row)
     now = {"exit_tt": basis.edge(q[lg["exit_tt"]], "exit", d), "exit_mk": basis.maker_now(q, d, "exit")[0]} if q else {}
     mk_pc, mk_how = basis.maker_pcts(bstats, d, "exit")
     pcs = {"exit_tt": basis.edge_pcts(((bstats or {}).get(lg["exit_tt"]) or {}).get("24h"), "exit_tt", d),
@@ -279,13 +318,16 @@ def cmd_orders(conn, rows: list[dict] | None = None, bstats_all: dict | None = N
                    f"{edge} · {', '.join(flags)}")
         if p["state"] == store.EXITING or p["exit_mode"]:
             out += exit_view(p, snap_rows.get(p["key"]), (bstats_all or {}).get(p["key"]))
+        elif p["state"] in (store.PENDING, store.ENTERING):
+            out += entry_view(p, snap_rows.get(p["key"]), (bstats_all or {}).get(p["key"]))
     if idle:
         names = ", ".join(f"#{p['id']} {p['key']}" for p in idle)
         out.append(f"open, nothing working: {names} (/pos)")
-    if not any(p["state"] == store.EXITING or p["exit_mode"] for p in working):
+    if not working:
         return "\n".join(out)
     out.append("edges in bp, + = in your favour (the units /exit passive's target uses). T/T = taker both ways; "
-               "HLmk = rest on HL at its best bid/ask, take Aster. Entry + exit edge = the basis P&L.")
+               "HLmk = rest on HL at its best bid/ask, take Aster; Astmk = rest on Aster, take HL's best bid/ask. "
+               "Entry + exit edge = the basis P&L.")
     return "\n".join(out)
 
 
