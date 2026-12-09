@@ -351,3 +351,57 @@ async def test_entry_edge_is_from_hedged_pairs(env):
     assert p["entry_edge_bps"] == pytest.approx(2.0, abs=0.1)            # what each hedged pair locked in
     assert legs_edge == pytest.approx(p["entry_edge_bps"], abs=0.2)      # the two agree
     assert "entry edge +2.0bp (hedged pairs)" in note.msgs[-1] and "averages say" not in note.msgs[-1]
+
+
+INIT8 = [  # /fills 8, in order: (venue, phase, qty, price, fee)
+    ("aster", "entry", -634, 0.15765, 0.0100), ("hl", "entry", 634, 0.15751, 0.0449),
+    ("aster", "entry", -636, 0.15717, 0.0100), ("hl", "entry", 97, 0.15708, 0.0069),
+    ("aster", "unwind", 539, 0.157669, 0.0297),
+    ("aster", "entry", -639, 0.15647, 0.0100), ("hl", "entry", 91, 0.15631, 0.0064),
+    ("aster", "unwind", 548, 0.15667, 0.0300),
+    ("aster", "entry", -639, 0.15631, 0.0100), ("hl", "entry", 639, 0.15618, 0.0449),
+    ("aster", "entry", -625, 0.15653, 0.0098), ("hl", "entry", 625, 0.15636, 0.0440),
+]
+
+
+def _init8(conn):
+    pid = store.create(conn, key="INIT", aster_symbol="INITUSDT", hl_coin="INIT", kind="coin", direction=1,
+                       maker="aster", state=store.OPEN, target_notional=327.0, entry_edge_bps=-3.1)
+    for venue, phase, q, px, fee in INIT8:
+        store.record_fill(conn, pid, venue, phase, q, px, fee, phase == "entry" and venue == "aster", None)
+    return pid
+
+
+def test_unwinds_close_against_the_clip_they_undid(tmp_path):
+    conn = store.connect(tmp_path / "t.db")
+    pid = _init8(conn)
+    lg = store.legs(conn, pid)
+    assert lg["aster"].qty == pytest.approx(-2086)
+    assert lg["aster"].avg == pytest.approx(0.156830, abs=2e-6)          # what the held coins were sold at
+    assert lg["hl"].avg == pytest.approx(0.156686, abs=2e-6)
+    assert am.edge_bps(lg["aster"].avg, lg["hl"].avg, 1, "enter") == pytest.approx(9.2, abs=0.1)
+    # The two unwinds' real cost: 539 x (0.157669 - 0.15717) + 548 x (0.15667 - 0.15647)
+    assert lg["aster"].realized == pytest.approx(-(539 * 0.000499 + 548 * 0.0002), abs=1e-6)
+
+
+def test_exits_still_close_at_the_average():
+    lg = store.Leg()
+    lg.apply(-10, 100.0, 0)
+    lg.apply(-10, 110.0, 0)
+    lg.apply(5, 104.0, 0)                                  # an exit, not an unwind: at the average (105)
+    assert lg.avg == pytest.approx(105.0) and lg.realized == pytest.approx(5.0)
+    lg.apply(5, 112.0, 0, lifo=True)                       # an unwind: against the 110 lot
+    # The exit left both lots 7.5 each (pro rata); the unwind takes 5 off the 110 lot.
+    assert lg.avg == pytest.approx((7.5 * 100 + 2.5 * 110) / 10) and lg.realized == pytest.approx(5.0 - 10.0)
+
+
+def test_trader_restart_corrects_a_stored_edge(tmp_path):
+    import trader as trmod
+    conn = store.connect(tmp_path / "t.db")
+    pid = _init8(conn)
+    t = trmod.Trader.__new__(trmod.Trader)
+    t.conn = conn
+    notes = t.recompute_entry_edges()
+    assert store.get(conn, pid)["entry_edge_bps"] == pytest.approx(9.2, abs=0.1)
+    assert notes and "-3.1 -> +9.2bp" in notes[0]
+    assert t.recompute_entry_edges() == []                 # idempotent

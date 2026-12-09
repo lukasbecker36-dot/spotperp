@@ -297,9 +297,9 @@ class Executor:
     def _run_legs(self, pid: int, after_fill_id: int) -> dict[str, store.Leg]:
         """Legs built from this run's fills only (an add), for its own fill prices and edge."""
         out = {"aster": store.Leg(), "hl": store.Leg()}
-        for f in self.conn.execute("SELECT venue, qty, price, fee FROM fills WHERE position_id=? AND id>? "
+        for f in self.conn.execute("SELECT venue, phase, qty, price, fee FROM fills WHERE position_id=? AND id>? "
                                    "ORDER BY id", (pid, after_fill_id)):
-            out[f["venue"]].apply(f["qty"], f["price"], f["fee"])
+            out[f["venue"]].apply(f["qty"], f["price"], f["fee"], lifo=f["phase"] == "unwind")
         return out
 
     @staticmethod

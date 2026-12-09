@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import config
 
@@ -63,28 +63,54 @@ class Leg:
     avg: float = 0.0          # average entry of the open qty
     realized: float = 0.0     # price P&L of the closed part (fees excluded)
     fees: float = 0.0
+    lots: list = field(default_factory=list)   # open lots [abs qty, price], oldest first
 
-    def apply(self, qty: float, price: float, fee: float) -> None:
+    def apply(self, qty: float, price: float, fee: float, lifo: bool = False) -> None:
+        """A fill. Reductions close at the AVERAGE (exits) — or, with lifo, against the most recent lots:
+        an unwind undoes the clip it was hedging, so it must close at that clip's price. At the average it
+        smeared the unwound clips' prices into what's still held (INIT #8: held Aster shown at 0.156637
+        against 0.156830 actually sold, so the entry edge read -3.1bp instead of +9.2bp)."""
         self.fees += fee
+        sgn = 1 if self.qty > 0 else -1
         if self.qty == 0 or (self.qty > 0) == (qty > 0):          # opening / adding
-            tot = self.qty + qty
-            self.avg = (self.avg * abs(self.qty) + price * abs(qty)) / abs(tot) if tot else 0.0
-            self.qty = tot
+            self.lots.append([abs(qty), price])
+            self.qty += qty
+            self._reavg()
             return
         close = min(abs(qty), abs(self.qty))                     # reducing (maybe flipping)
-        self.realized += close * (price - self.avg) * (1 if self.qty > 0 else -1)
+        if lifo:
+            left = close
+            while left > 1e-12 and self.lots:
+                take = min(self.lots[-1][0], left)
+                self.realized += take * (price - self.lots[-1][1]) * sgn
+                self.lots[-1][0] -= take
+                left -= take
+                if self.lots[-1][0] <= 1e-12:
+                    self.lots.pop()
+        else:
+            self.realized += close * (price - self.avg) * sgn
+            keep = (abs(self.qty) - close) / abs(self.qty)
+            for lot in self.lots:                                # pro rata: the average is unchanged
+                lot[0] *= keep
         rest = abs(qty) - close
         self.qty += qty
         if abs(self.qty) < 1e-12:
-            self.qty, self.avg = 0.0, 0.0
+            self.qty, self.avg, self.lots = 0.0, 0.0, []
         elif rest > 0:                                            # flipped through flat
-            self.avg = price
+            self.lots, self.avg = [[abs(self.qty), price]], price
+        else:
+            self._reavg()
+
+    def _reavg(self) -> None:
+        q = sum(l[0] for l in self.lots)
+        self.avg = sum(l[0] * l[1] for l in self.lots) / q if q > 1e-12 else 0.0
 
 
 def legs(conn: sqlite3.Connection, position_id: int) -> dict[str, Leg]:
     out = {"aster": Leg(), "hl": Leg()}
-    for f in conn.execute("SELECT venue, qty, price, fee FROM fills WHERE position_id=? ORDER BY id", (position_id,)):
-        out[f["venue"]].apply(f["qty"], f["price"], f["fee"])
+    for f in conn.execute("SELECT venue, phase, qty, price, fee FROM fills WHERE position_id=? ORDER BY id",
+                          (position_id,)):
+        out[f["venue"]].apply(f["qty"], f["price"], f["fee"], lifo=f["phase"] == "unwind")
     return out
 
 

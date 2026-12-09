@@ -95,9 +95,33 @@ class Trader:
                 store.update(self.conn, p["id"], state=store.OPEN, exit_mode=None)
                 notes.append(f"#{p['id']} {p['key']}: exit interrupted -> OPEN (re-issue /exit)")
             await self.books.watch(p["aster_symbol"], p["hl_coin"])
+        notes += self.recompute_entry_edges()
         if notes:
             await self.n.alert("♻️ trader restarted:\n" + "\n".join(notes))
         await self.guard_once(startup=True)
+
+    def recompute_entry_edges(self) -> list[str]:
+        """Re-derive the stored entry edge of active positions that had unwinds, from legs that now close an
+        unwind against the clip it undid (store.Leg lifo). Before that, unwinds closed at the average and
+        smeared their prices into the held legs: INIT #8 was stored at -3.1bp for about +9.2bp. Idempotent:
+        a position already right is left alone."""
+        notes = []
+        for p in store.active(self.conn):
+            if p["state"] != store.OPEN or not self.conn.execute(
+                    "SELECT 1 FROM fills WHERE position_id=? AND phase='unwind' LIMIT 1", (p["id"],)).fetchone():
+                continue
+            lg = store.legs(self.conn, p["id"])
+            if not lg["aster"].qty or not lg["hl"].qty:
+                continue
+            edge = am.edge_bps(lg["aster"].avg, lg["hl"].avg, p["direction"], "enter")
+            old = p["entry_edge_bps"]
+            if old is None or abs(edge - old) > 0.5:
+                store.update(self.conn, p["id"], entry_edge_bps=edge)
+                store.journal(self.conn, f"#{p['id']} entry edge recomputed {old} -> {edge:.2f}bp")
+                notes.append(f"#{p['id']} {p['key']}: entry edge corrected "
+                             f"{'?' if old is None else f'{old:+.1f}'} -> {edge:+.1f}bp (unwinds now close "
+                             f"against the clip they undid)")
+        return notes
 
     # ── commands ──
     async def _command_loop(self) -> None:
