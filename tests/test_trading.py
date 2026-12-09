@@ -160,3 +160,24 @@ def test_fills_lists_every_fill_legs_and_edges(tmp_path):
     assert "incl. clips later unwound: 539" in out and "recorded entry edge -3.1bp" in out
     assert "realised price" in out
     assert tc.cmd_fills(conn, []).startswith("#1 INIT")              # newest by default
+
+
+async def test_aster_margin_type_already_set_counts_as_done():
+    from trading import AsterTrader, TradeError as TE
+    t = AsterTrader.__new__(AsterTrader)
+    calls = []
+
+    async def call(method, path, params, order=False):
+        calls.append(params)
+        raise TE("Aster /fapi/v3/marginType: -4046 No need to change margin type.")
+    t._call = call
+    await t.set_margin_type("INITUSDT", True)                 # no raise
+    assert calls == [{"symbol": "INITUSDT", "marginType": "ISOLATED"}]
+
+
+async def test_add_refuses_a_leverage_change(tmp_path, monkeypatch):
+    conn = store.connect(tmp_path / "t.db")
+    monkeypatch.setattr(tc, "_queue_and_wait", _fake_queue)
+    store.create(conn, key="AERO", aster_symbol="AEROUSDT", hl_coin="AERO", kind="coin", direction=-1,
+                 maker="aster", state=store.OPEN, target_notional=300.0)
+    assert "can't change on an add" in await tc.cmd_enter(conn, ["AERO", "100", "lev=5"], find_row, [ROW])

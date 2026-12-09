@@ -17,7 +17,7 @@ import config
 import store
 
 TRADE_HELP = """— trading (live, the two arb sub-accounts) —
-/enter SYMBOL NOTIONAL [min_edge] [maker=hl|aster] [lev=N] [mins=N] [long|short] — maker entry: rest on the maker venue, hedge every fill with an IOC on the other. min_edge = basis edge floor in bp (+ = in your favour; default {floor:g}). maker defaults to the thinner book. Direction defaults to the funding gap's (long/short = the Aster side). On a pair already held (OPEN) it ADDS NOTIONAL to that position, same direction.
+/enter SYMBOL NOTIONAL [min_edge] [maker=hl|aster] [lev=N] [mins=N] [long|short] — maker entry: rest on the maker venue, hedge every fill with an IOC on the other. min_edge = basis edge floor in bp (+ = in your favour; default {floor:g}). maker defaults to the thinner book. Direction defaults to the funding gap's (long/short = the Aster side). New entries are ISOLATED margin on both legs at lev=N (default {lev}x). On a pair already held (OPEN) it ADDS NOTIONAL to that position, same direction, keeping its margin and leverage.
 /exit ID|SYMBOL now [qty] — taker close both legs (qty: coins or $500; omit = all)
 /exit ID|SYMBOL passive [target_bp] [qty] — maker close on the maker venue, hedged per fill; rests only while the exit edge ≥ target
 /cancel ID|SYMBOL — stop a working entry or exit
@@ -29,7 +29,8 @@ TRADE_HELP = """— trading (live, the two arb sub-accounts) —
 
 
 def help_text() -> str:
-    return TRADE_HELP.format(floor=config.ENTRY_DEFAULT_MIN_EDGE_BPS, stop=config.STOP_BEFORE_LIQ_PCT)
+    return TRADE_HELP.format(floor=config.ENTRY_DEFAULT_MIN_EDGE_BPS, stop=config.STOP_BEFORE_LIQ_PCT,
+                             lev=config.ENTRY_DEFAULT_LEVERAGE)
 
 
 async def _queue_and_wait(conn, cmd: str, wait_s: float = 6.0, **args) -> str:
@@ -110,6 +111,9 @@ async def cmd_enter(conn, args: list[str], find_row, rows) -> str:
             return (f"adding ${notional:,.0f} would take #{held['id']} to ~${cur + notional:,.0f} a leg, over the "
                     f"cap ${config.MAX_POSITION_USD:,.0f} (MAX_POSITION_USD)")
         add_maker = kv.get("maker", "").lower() or held["maker"]
+        if lev is not None:
+            return (f"lev= can't change on an add: #{held['id']} keeps its margin mode and leverage (venues "
+                    f"refuse a switch with a position open). Send it without lev=")
         res = await _queue_and_wait(conn, "add", pid=held["id"], notional=notional, min_edge=min_edge,
                                     maker=add_maker, leverage=lev, minutes=mins)
         return (f"#{held['id']} {row['key']}: {res} — adding ${notional:,.0f} a leg to ~${cur:,.0f}, "

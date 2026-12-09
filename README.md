@@ -41,6 +41,10 @@ Live perp-perp execution on the two arb sub-accounts, ported from the old perp-s
   ENTRY_MAX_CLIP_USD). Each fill is hedged at once with an IOC capped at floor - ENTRY_HEDGE_SLIP_BPS; what the
   cap can't hedge is unwound; a clip that can't be hedged at all stops the entry. On a pair already held
   (OPEN) /enter **adds** NOTIONAL to that position (same direction; the total stays under MAX_POSITION_USD).
+- **Margin**: a new entry first sets both legs to `ENTRY_MARGIN_MODE` (default **isolated**) at lev=N, or
+  `ENTRY_DEFAULT_LEVERAGE` (3x) when none is given — isolated liquidation sits about 1/leverage away. A
+  venue refusal is reported and the entry goes on at that leg's current setting. Adds keep the position's
+  mode and leverage (venues refuse a switch with a position open).
 - **/orders**: per position, the exit target (or the 24h-p90 level the exit alert watches), the exit edge
   now (T/T and HL maker) with the distance to the target, and the exit edge's 24h p10/50/90.
 - **/exit ID now [qty]**: IOC both legs (reduce-only). **/exit ID passive [target] [qty]**: maker on the maker

@@ -107,12 +107,8 @@ class Executor:
         floor = p["min_edge_bps"] if p["min_edge_bps"] is not None else config.ENTRY_DEFAULT_MIN_EDGE_BPS
         store.update(self.conn, pid, state=store.ENTERING)
         await self.v.books.watch(p["aster_symbol"], p["hl_coin"])
-        if p["leverage"]:
-            try:
-                await self.v.aster.set_leverage(p["aster_symbol"], int(p["leverage"]))
-                await self.v.hl.set_leverage(p["hl_coin"], int(p["leverage"]))
-            except TradeError as e:
-                await self.say(f"⚠️ arb #{pid} {p['key']}: leverage not set ({e}); entering at the current setting")
+        if not adding:                                  # an add keeps the position's margin mode and leverage
+            await self._set_margin(p)
         cap_check = getattr(self.v.hl, "at_oi_cap", None)
         if cap_check:
             try:
@@ -272,6 +268,35 @@ class Executor:
         except asyncio.CancelledError:
             raise                                       # shutdown: recovery cancels resting orders on restart
         await self._finish_entry(pid, why, start_fill, run)
+
+    async def _set_margin(self, p) -> None:
+        """Margin mode and leverage on both legs before a NEW entry. Isolated (ENTRY_MARGIN_MODE) gets a
+        leverage even when /enter gave none (ENTRY_DEFAULT_LEVERAGE), and it is recorded on the position.
+        A refusal is reported and the entry goes ahead at the venue's current setting."""
+        isolated = config.ENTRY_MARGIN_MODE == "isolated"
+        lev = int(p["leverage"]) if p["leverage"] else (config.ENTRY_DEFAULT_LEVERAGE if isolated else None)
+        problems = []
+        if isolated:
+            try:
+                await self.v.aster.set_margin_type(p["aster_symbol"], True)
+            except TradeError as e:
+                problems.append(f"Aster isolated: {e}")
+        if lev:
+            try:
+                await self.v.aster.set_leverage(p["aster_symbol"], lev)
+            except TradeError as e:
+                problems.append(f"Aster {lev}x: {e}")
+            try:                                        # HL sets mode and leverage in one call
+                await self.v.hl.set_leverage(p["hl_coin"], lev, cross=not isolated)
+            except TradeError as e:
+                problems.append(f"HL {'isolated ' if isolated else ''}{lev}x: {e}")
+            store.update(self.conn, p["id"], leverage=lev)
+        mode = "isolated" if isolated else "cross"
+        if problems:
+            await self.say(f"⚠️ arb #{p['id']} {p['key']}: margin not fully set ({'; '.join(problems)}); "
+                           f"entering at the venue's current setting for that leg")
+        else:
+            store.journal(self.conn, f"#{p['id']} margin {mode}" + (f" {lev}x" if lev else ""))
 
     async def _unwind(self, p, venue: str, opened_side: str, qty: float,
                       opened_px: float = 0.0) -> tuple[float, float]:

@@ -201,6 +201,17 @@ class AsterTrader:
     async def set_leverage(self, symbol: str, leverage: int) -> None:
         await self._call("POST", "/fapi/v3/leverage", {"symbol": symbol, "leverage": leverage})
 
+    async def set_margin_type(self, symbol: str, isolated: bool) -> None:
+        """ISOLATED or CROSSED for the symbol. Already in that mode (-4046 'No need to change margin type')
+        counts as success; any other refusal — e.g. an open position or order on the symbol — raises."""
+        try:
+            await self._call("POST", "/fapi/v3/marginType",
+                             {"symbol": symbol, "marginType": "ISOLATED" if isolated else "CROSSED"})
+        except TradeError as e:
+            if "4046" in str(e) or "no need to change margin type" in str(e).lower():
+                return
+            raise
+
     async def stop(self, symbol: str, side: str, trigger_px: float) -> OrderState:
         """Reduce-only STOP_MARKET closing the whole position when the MARK crosses trigger_px."""
         p = {"symbol": symbol, "side": side, "type": "STOP_MARKET", "closePosition": "true",

@@ -59,6 +59,13 @@ ENTRY_HEDGE_SLIP_BPS = _f("ENTRY_HEDGE_SLIP_BPS", 10)      # hedge may land this
 # An entry keeps working until its notional is HEDGED (unwound clips don't count), but stops once the clips
 # it has had to unwind add up to this multiple of the target: the maker side is being picked off.
 ENTRY_MAX_UNWIND_MULT = _f("ENTRY_MAX_UNWIND_MULT", 1.0)
+# New entries set both legs to this margin mode first: "isolated" (each leg backed only by its own margin,
+# notional / leverage) or "cross" (backed by the whole sub-account). Adds keep the position's mode: the
+# venues refuse a switch while a position is open.
+ENTRY_MARGIN_MODE = os.environ.get("ENTRY_MARGIN_MODE", "isolated").strip().lower()
+# Leverage for a new ISOLATED entry when /enter gives no lev=N. Isolated liquidation sits about 1/leverage
+# away, so inheriting a venue's 10-20x default would leave each leg 5-10% from liquidation.
+ENTRY_DEFAULT_LEVERAGE = int(_f("ENTRY_DEFAULT_LEVERAGE", 3))
 MAX_HEDGE_SLIP_BPS = _f("MAX_HEDGE_SLIP_BPS", 50)          # never cap a hedge further than this past the touch
 MIN_HEDGE_NOTIONAL_USD = _f("MIN_HEDGE_NOTIONAL_USD", 11)  # HL rejects orders under $10: batch small fills
 UNWIND_SLIP_BPS = _f("UNWIND_SLIP_BPS", 50)

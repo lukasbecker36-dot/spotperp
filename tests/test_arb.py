@@ -131,6 +131,12 @@ class FakeTrader:
     async def income(self, *a):
         return [{"income": "0.5"}]
 
+    async def set_margin_type(self, sym, isolated):
+        self.margin = ("isolated" if isolated else "cross", sym)
+
+    async def set_leverage(self, sym, lev, cross=True):
+        self.leverage = (lev, cross)
+
     async def info(self, body):
         return [{"delta": {"coin": "XYZ", "usdc": "0.25"}}]
 
@@ -405,3 +411,31 @@ def test_trader_restart_corrects_a_stored_edge(tmp_path):
     assert store.get(conn, pid)["entry_edge_bps"] == pytest.approx(9.2, abs=0.1)
     assert notes and "-3.1 -> +9.2bp" in notes[0]
     assert t.recompute_entry_edges() == []                 # idempotent
+
+
+async def test_new_entry_sets_isolated_margin_and_a_default_leverage(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    monkeypatch.setattr(config, "ENTRY_MARGIN_MODE", "isolated")
+    monkeypatch.setattr(config, "ENTRY_DEFAULT_LEVERAGE", 3)
+    pid = _new(conn)
+    await ex.run_entry(pid)
+    assert a.margin == ("isolated", "XYZUSDT") and a.leverage == (3, True)   # Aster: leverage call has no mode
+    assert h.leverage == (3, False)                                          # HL: isCross False = isolated
+    assert store.get(conn, pid)["leverage"] == 3
+    # An add keeps the position's margin mode and leverage: nothing is re-set.
+    a.margin = h.leverage = None
+    await ex.run_entry(pid, add_notional=100.0)
+    assert a.margin is None and h.leverage is None
+
+
+async def test_margin_refusal_is_reported_and_the_entry_goes_on(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    monkeypatch.setattr(config, "ENTRY_MARGIN_MODE", "isolated")
+
+    async def refuse(sym, isolated):
+        raise TradeError("Aster /fapi/v3/marginType: -4048 Margin type cannot be changed if there exists position.")
+    a.set_margin_type = refuse
+    pid = _new(conn)
+    await ex.run_entry(pid)
+    assert any("margin not fully set" in m and "-4048" in m for m in note.msgs)
+    assert store.get(conn, pid)["state"] == store.OPEN
