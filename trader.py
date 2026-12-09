@@ -47,10 +47,11 @@ class Trader:
         hl_sub = os.environ.get("HL_SUBACCOUNT_ADDRESS", "")
         if not hl_sub or not os.environ.get("HL_PRIVATE_KEY") or not os.environ.get("HL_WALLET_ADDRESS"):
             raise RuntimeError("HL_SUBACCOUNT_ADDRESS / HL_PRIVATE_KEY / HL_WALLET_ADDRESS not set")
-        self.books = Books(session)
+        self.books = Books(session, hl_user=hl_sub)
         self.v = Venues(AsterTrader(session, creds),
                         HLTrader(session, os.environ["HL_PRIVATE_KEY"], os.environ["HL_WALLET_ADDRESS"], hl_sub),
                         self.books)
+        self.v.hl.feed = self.books
         self.conn = store.connect()
         self.ex = Executor(self.conn, self.v, self.n)
         self.flags: dict[str, float] = store.kv_get(self.conn, "alert_flags", {}) or {}

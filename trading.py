@@ -226,8 +226,11 @@ class HLTrader:
             raise TradeError("HL_PRIVATE_KEY does not match HL_WALLET_ADDRESS")
         self.specs: dict[str, Spec] = {}
         self._last_nonce = 0
+        self.feed = None                 # feeds.Books with orderUpdates for the vault: fills without REST
+        self._rest_checked: dict[str, float] = {}
 
-    async def info(self, body: dict, tries: int = 4) -> Any:
+    async def info(self, body: dict, tries: int = 7) -> Any:
+        """REST /info with back-off: this box's IP is shared with other HL bots and often rate-limited."""
         for k in range(tries):
             try:
                 async with self.s.post(config.HL_INFO_URL, json=body, timeout=aiohttp.ClientTimeout(total=10)) as r:
@@ -237,7 +240,7 @@ class HLTrader:
             except (aiohttp.ClientError, asyncio.TimeoutError, TradeError) as e:
                 if k == tries - 1:
                     raise TradeError(f"HL {body.get('type')}: {e}") from e
-                await asyncio.sleep(1.5 * (k + 1))
+                await asyncio.sleep(min(1.0 * 2 ** k, 10.0))
 
     async def load_specs(self) -> None:
         dexs = await self.info({"type": "perpDexs"})
@@ -335,7 +338,31 @@ class HLTrader:
             return OrderState("", "cancelled", 0.0, 0.0, s)
         raise TradeError(f"HL IOC {coin}: {err}")
 
+    def _from_feed(self, order_id: str) -> OrderState | None:
+        """The order's state from the websocket, if the stream has been up since the order first appeared."""
+        f = self.feed
+        rec = f.hl_orders.get(str(order_id)) if f else None
+        if not rec or not f.hl_ws_since or f.hl_ws_since > rec[2]:
+            return None
+        st, filled, _ = rec
+        status = ("open" if st == "open" else "filled" if st == "filled" else
+                  "rejected" if st == "rejected" else "cancelled" if st.endswith("anceled") else "unknown")
+        return OrderState(str(order_id), status, filled, 0.0, rec)
+
     async def query(self, coin: str, order_id: str) -> OrderState:
+        st = self._from_feed(order_id)
+        now = time.time()
+        if st is not None and now - self._rest_checked.get(order_id, now) < 20:
+            return st                                    # REST cross-check at most every 20s
+        self._rest_checked[order_id] = now
+        try:
+            return await self._query_rest(order_id)
+        except TradeError:
+            if st is not None:
+                return st
+            raise
+
+    async def _query_rest(self, order_id: str) -> OrderState:
         d = await self.info({"type": "orderStatus", "user": self.vault, "oid": int(order_id)})
         o = (d or {}).get("order") or {}
         st = o.get("status", "")
@@ -361,7 +388,12 @@ class HLTrader:
             await self._exchange({"type": "cancel", "cancels": [{"a": self.specs[coin].asset, "o": int(order_id)}]})
         except TradeError as e:
             log.info("HL cancel %s: %s", order_id, e)         # already filled/cancelled
-        return await self.query(coin, order_id)
+        for _ in range(10):                                  # the stream confirms within a moment
+            st = self._from_feed(order_id)
+            if st is not None and st.status != "open":
+                return st
+            await asyncio.sleep(0.2)
+        return await self._query_rest(order_id)
 
     async def open_orders(self) -> list[dict]:
         out = []

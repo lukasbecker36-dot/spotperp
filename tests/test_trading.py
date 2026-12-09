@@ -48,3 +48,20 @@ async def test_enter_queues_with_defaults(tmp_path, monkeypatch):
 
 async def _fake_queue(conn, cmd, wait_s=6.0, **args):
     return json.dumps(args).replace(" ", "")
+
+
+async def test_hl_order_state_from_stream_only_when_stream_saw_it():
+    import time
+    from trading import HLTrader
+    h = HLTrader.__new__(HLTrader)
+    h._rest_checked = {}
+
+    class Feed:
+        hl_ws_since = time.time() - 60
+        hl_orders = {"1": ("open", 0.0, time.time() - 5), "2": ("filled", 3.0, time.time() - 5),
+                     "3": ("canceled", 1.0, time.time() - 120)}     # #3 predates this connection
+    h.feed = Feed()
+    assert h._from_feed("1").status == "open" and h._from_feed("2").filled == 3.0
+    assert h._from_feed("3") is None and h._from_feed("9") is None
+    Feed.hl_ws_since = 0.0                                            # stream down: never trust it
+    assert h._from_feed("1") is None

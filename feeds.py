@@ -51,9 +51,13 @@ class Book:
 
 
 class Books:
-    def __init__(self, session: aiohttp.ClientSession):
+    def __init__(self, session: aiohttp.ClientSession, hl_user: str | None = None):
         self.s = session
+        self.hl_user = hl_user.lower() if hl_user else None
         self.books: dict[tuple[str, str], Book] = {}
+        # HL order updates for hl_user (the arb sub-account): oid -> (status, filled, first_seen_s)
+        self.hl_orders: dict[str, tuple[str, float, float]] = {}
+        self.hl_ws_since = 0.0                      # when the current HL stream connected (0 = down)
         self.aster_syms: set[str] = set()
         self.hl_coins: set[str] = set()
         self._hl_ws = None
@@ -117,10 +121,22 @@ class Books:
                     self._hl_ws = ws
                     for c in list(self.hl_coins):
                         await ws.send_json({"method": "subscribe", "subscription": {"type": "l2Book", "coin": c}})
+                    if self.hl_user:
+                        await ws.send_json({"method": "subscribe",
+                                            "subscription": {"type": "orderUpdates", "user": self.hl_user}})
+                    self.hl_ws_since = time.time()
                     async for msg in ws:
                         if msg.type != aiohttp.WSMsgType.TEXT:
                             continue
                         d = json.loads(msg.data)
+                        if d.get("channel") == "orderUpdates":
+                            for u in d.get("data") or []:
+                                o = u.get("order") or {}
+                                oid = str(o.get("oid"))
+                                filled = max(float(o.get("origSz") or 0) - float(o.get("sz") or 0), 0.0)
+                                first = self.hl_orders.get(oid, (None, 0, time.time()))[2]
+                                self.hl_orders[oid] = (str(u.get("status", "")), filled, first)
+                            continue
                         if d.get("channel") == "l2Book":
                             x = d["data"]
                             lv = x.get("levels") or [[], []]
@@ -130,6 +146,7 @@ class Books:
             except Exception as e:
                 log.warning("HL book stream: %s", e)
             self._hl_ws = None
+            self.hl_ws_since = 0.0
             await asyncio.sleep(3)
 
     async def _aster_loop(self) -> None:

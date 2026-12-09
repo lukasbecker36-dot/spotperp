@@ -28,7 +28,7 @@ log = logging.getLogger("live_monitor")
 VOLUME_REFRESH_SECONDS = 300
 HISTORY_DAYS = 8
 BASIS_STATS_SECONDS = 600
-HL_HISTORY_PAUSE_S = 3.0          # ~20 HL calls/min from this loop, well inside the per-IP budget
+HL_HISTORY_PAUSE_S = 10.0         # ~6 HL calls/min: the per-IP budget is shared with ~15 other HL bots here
 
 
 def _write_json(path, obj) -> None:
