@@ -278,6 +278,18 @@ class Trader:
         store.kv_set(self.conn, "alert_flags", self.flags)
         return True
 
+    def _sustained(self, key: str, ok: bool, now: float, hold_s: float) -> bool:
+        """True once `ok` has held on every check for `hold_s` seconds; one miss restarts the clock. In
+        memory only: after a restart a condition must hold the full time again."""
+        since = getattr(self, "_since", None)
+        if since is None:
+            since = self._since = {}
+        if not ok:
+            since.pop(key, None)
+            return False
+        start = since.setdefault(key, now)
+        return now - start >= hold_s
+
     async def guard_once(self, startup: bool = False) -> None:
         try:
             ap, hp = await self._venue_positions()
@@ -429,6 +441,8 @@ class Trader:
                 await self.n.alert(f"↘️ arb #{p['id']} {p['key']}: funding has turned against the position "
                                    f"(gap now {row['gap_now_h'] * 8760:+.0%}/yr, 24h {row['gap_24h_h'] * 8760:+.0%}/yr). "
                                    f"/pos for P&L; /exit {p['id']} now|passive to close.")
+        if not self._sustained(f"exit-{p['id']}", bool(fired), time.time(), config.EXIT_ALERT_SUSTAIN_SECONDS):
+            fired = []
         if fired and self._once(f"exitedge-{p['id']}", 2 * 3600):
             msg = f"🎯 arb #{p['id']} {p['key']}: exit opportunity — " + "; ".join(fired)
             if p["auto_exit"] and not self.ex.busy(p["id"]):

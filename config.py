@@ -81,6 +81,9 @@ EXIT_ALERT_MIN_HISTORY_H = _f("EXIT_ALERT_MIN_HISTORY_H", 12)
 # the exit-opportunity alert also needs the basis gain from closing (entry + exit edge - exit fees)
 # to be worth at least this many days of the funding the position currently earns
 EXIT_ALERT_FUNDING_DAYS = _f("EXIT_ALERT_FUNDING_DAYS", 2.5)
+# The exit opportunity must hold on every guard pass for this long before it alerts (and before /auto acts
+# on it), so a one-pass flicker in the book can't. Checked every GUARD_INTERVAL_SECONDS.
+EXIT_ALERT_SUSTAIN_SECONDS = _f("EXIT_ALERT_SUSTAIN_SECONDS", 120)
 
 # ── Funding-arb screener ──
 FUNDING_SCAN_SECONDS = float(os.environ.get("FUNDING_SCAN_SECONDS", "60"))

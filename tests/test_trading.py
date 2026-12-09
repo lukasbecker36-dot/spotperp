@@ -219,3 +219,13 @@ async def test_assetmode_command_usage_and_queue(tmp_path, monkeypatch):
     assert json.loads(await tc.cmd_assetmode(conn, ["SINGLE"])) == {"mode": "single"}
     assert json.loads(await tc.cmd_assetmode(conn, [])) == {"mode": "status"}
     assert "usage" in await tc.cmd_assetmode(conn, ["iso"])
+
+
+def test_exit_alert_needs_the_opportunity_to_hold():
+    import trader as trmod
+    t = trmod.Trader.__new__(trmod.Trader)
+    s = lambda now, ok=True: t._sustained("exit-8", ok, now, 120)   # noqa: E731
+    assert not s(0) and not s(30) and not s(90)          # first seen at 0: not yet
+    assert s(120) and s(150)                              # held 2 minutes: alert
+    assert not s(180, ok=False)                           # gone for one pass: clock restarts
+    assert not s(210) and not s(300) and s(330)
