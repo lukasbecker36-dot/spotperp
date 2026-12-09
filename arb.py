@@ -257,7 +257,7 @@ class Executor:
                 ref = tb.touch(t_side)
                 a_px, h_px = (px, ref) if m == "aster" else (ref, px)
                 edge_now = am.edge_bps(a_px, h_px, d, "enter")
-                edge_ok = edge_now >= floor
+                edge_ok = edge_now >= floor + config.ENTRY_KEEP_BUFFER_BPS
                 depth = tb.depth_within(t_side, am.hedge_cap(m, px, d, "enter", floor))
                 size = am.floor_qty(min(remaining, config.ENTRY_MAX_CLIP_USD / px, depth), step)
                 size_ok = size >= step and size * px >= min_usd
@@ -284,12 +284,16 @@ class Executor:
                         order = None
                     else:
                         open_qty = order_qty - seen
-                        if ((px != order_px or not edge_ok or abs(min(size, remaining) - open_qty) >= step)
-                                and time.monotonic() - last_reprice >= config.REPRICE_MIN_SECONDS):
+                        # The edge of the order AS IT RESTS (its price, not the touch it would rejoin at)
+                        # against the other venue's touch now: under floor + buffer → pull it immediately.
+                        oa, oh = (order_px, ref) if m == "aster" else (ref, order_px)
+                        stale = am.edge_bps(oa, oh, d, "enter") < floor + config.ENTRY_KEEP_BUFFER_BPS
+                        if stale or ((px != order_px or not edge_ok or abs(min(size, remaining) - open_qty) >= step)
+                                     and time.monotonic() - last_reprice >= config.REPRICE_MIN_SECONDS):
                             absorb(await mt.cancel(m_sym, order.order_id))
                             order = None
                 await hedge()
-                await asyncio.sleep(config.POLL_SECONDS)
+                await asyncio.sleep(config.ENTRY_RESTING_POLL_SECONDS if order is not None else config.POLL_SECONDS)
         except asyncio.CancelledError:
             raise                                       # shutdown: recovery cancels resting orders on restart
         self._record_run(p, run, why)

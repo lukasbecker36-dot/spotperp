@@ -153,6 +153,8 @@ class Note:
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "POLL_SECONDS", 0.001)
     monkeypatch.setattr(config, "REPRICE_MIN_SECONDS", 0.0)
+    monkeypatch.setattr(config, "ENTRY_RESTING_POLL_SECONDS", 0.001)
+    monkeypatch.setattr(config, "ENTRY_KEEP_BUFFER_BPS", 0.0)
     monkeypatch.setattr(config, "ENTRY_MAX_CLIP_USD", 100.0)
     conn = store.connect(tmp_path / "t.db")
     books = FakeBooks()
@@ -493,3 +495,38 @@ async def test_exit_now_sends_one_clip_with_both_legs(env):
     await ex.run_exit_now(pid, None)
     clips = [m for m in note.msgs if "exit clip (taker both)" in m]
     assert len(clips) == 1 and "basis P&L" in clips[0]
+
+
+async def test_resting_entry_pulled_at_once_when_edge_drops_under_floor(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    monkeypatch.setattr(config, "REPRICE_MIN_SECONDS", 1000.0)       # ordinary repricing can't fire
+    h.fill_per_query = 0.0                                             # the HL bid never fills
+    pid = _new(conn)                                                   # long Aster / short HL, edge +2bp
+    store.update(conn, pid, timeout_min=0.002)
+    real_query = h.query
+    cancels, queries = [], []
+
+    async def query(sym, oid):
+        queries.append(oid)
+        books.set("aster", "XYZUSDT", 100.02, 100.04)                 # Aster ask up: edge now -2bp
+        return await real_query(sym, oid)
+
+    real_cancel = h.cancel
+
+    async def cancel(sym, oid):
+        cancels.append(oid)
+        return await real_cancel(sym, oid)
+    h.query, h.cancel = query, cancel
+    await ex.run_entry(pid)
+    # pulled on the first look after the edge collapsed — not left resting (and queried) until the timeout
+    assert len(h.orders) == 1 and cancels == list(h.orders) and len(queries) <= 2
+    assert store.get(conn, pid)["state"] == store.CANCELLED          # nothing filled, nothing unwound
+
+
+async def test_keep_buffer_stops_placing_at_the_floor(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    monkeypatch.setattr(config, "ENTRY_KEEP_BUFFER_BPS", 2.5)          # edge +2bp, floor 0: under floor+2.5
+    pid = _new(conn)
+    store.update(conn, pid, timeout_min=0.002)
+    await ex.run_entry(pid)
+    assert not h.orders and store.get(conn, pid)["state"] == store.CANCELLED
