@@ -465,3 +465,31 @@ async def test_entry_runs_record_quoted_vs_achieved_by_maker(env):
     import trade_cmds as tc
     out = tc.cmd_entrystats(conn, [])
     assert out.splitlines()[2].startswith("HL") and "last runs:" in out and "maker hl" in out
+
+
+async def test_clip_alerts_on_entry_and_exit(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)
+    await ex.run_entry(pid)
+    clips = [m for m in note.msgs if "entry clip" in m]
+    assert len(clips) == 2                                                   # two $100 clips
+    assert "bought Aster / sold HL" in clips[0] and "entry edge +2.0bp locked" in clips[0]
+    assert "this run 1.98 @ +2.0bp" in clips[1]
+    await ex.run_exit_passive(pid, None, None)
+    ex_clips = [m for m in note.msgs if "exit clip" in m]
+    assert ex_clips and all("sold Aster / bought HL" in m and "exit edge" in m and "basis P&L" in m
+                            and "entry +2.0bp" in m for m in ex_clips)
+    monkeypatch.setattr(config, "CLIP_ALERTS", False)
+    n = len(note.msgs)
+    pid2 = _new(conn)
+    await ex.run_entry(pid2)
+    assert not any("clip" in m for m in note.msgs[n:])
+
+
+async def test_exit_now_sends_one_clip_with_both_legs(env):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)
+    await ex.run_entry(pid)
+    await ex.run_exit_now(pid, None)
+    clips = [m for m in note.msgs if "exit clip (taker both)" in m]
+    assert len(clips) == 1 and "basis P&L" in clips[0]

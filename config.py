@@ -70,6 +70,7 @@ ENTRY_DEFAULT_LEVERAGE = int(_f("ENTRY_DEFAULT_LEVERAGE", 3))
 # fills when HL moves and is hedged against a still-stale Aster; resting on Aster gets picked off.
 ENTRY_DEFAULT_MAKER = os.environ.get("ENTRY_DEFAULT_MAKER", "hl").lower()
 MAX_HEDGE_SLIP_BPS = _f("MAX_HEDGE_SLIP_BPS", 50)          # never cap a hedge further than this past the touch
+CLIP_ALERTS = os.environ.get("CLIP_ALERTS", "1") != "0"   # an alert per hedged clip on entry and exit
 MIN_HEDGE_NOTIONAL_USD = _f("MIN_HEDGE_NOTIONAL_USD", 11)  # HL rejects orders under $10: batch small fills
 UNWIND_SLIP_BPS = _f("UNWIND_SLIP_BPS", 50)
 EXIT_SLIP_BPS = _f("EXIT_SLIP_BPS", 50)                    # /exit now and passive-exit hedges

@@ -91,6 +91,16 @@ class Executor:
         fee = qty * price * am.fee_rate(venue, maker, p["kind"])
         store.record_fill(self.conn, p["id"], venue, phase, qty if side == "BUY" else -qty, price, fee, maker, oid)
 
+    async def _clip_say(self, msg: str) -> None:
+        if config.CLIP_ALERTS:
+            await self.say(msg)
+
+    @staticmethod
+    def _sides(d: int, phase: str) -> str:
+        """What a hedged clip did on each venue, e.g. 'sold Aster / bought HL'."""
+        short_aster = (d > 0) == (phase == "enter")
+        return "sold Aster / bought HL" if short_aster else "bought Aster / sold HL"
+
     # ── entry ──
     async def run_entry(self, pid: int, add_notional: float | None = None) -> None:
         """Enter a new position, or (add_notional) scale up an OPEN one: same maker/hedge loop, sized to the
@@ -199,6 +209,13 @@ class Executor:
                 run["q"] += hedged
                 run["a_val"] += hedged * a_px
                 run["h_val"] += hedged * h_px
+                clip_edge = am.edge_bps(a_px, h_px, d, "enter")
+                run_edge = am.edge_bps(run["a_val"] / run["q"], run["h_val"] / run["q"], d, "enter")
+                await self._clip_say(
+                    f"🧩 #{pid} {p['key']} entry clip: {hedged:g} (~${hedged * a_px:,.0f}) {self._sides(d, 'enter')} "
+                    f"@ Aster {a_px:g} / HL {h_px:g} → entry edge {clip_edge:+.1f}bp locked "
+                    f"(floor {floor:+.1f}) · this run {run['q']:g} @ {run_edge:+.1f}bp · "
+                    f"{remaining:g} to go")
             naked = am.floor_qty(unhedged - hedged, step)
             unhedged = 0.0
             if naked >= step:
@@ -437,34 +454,56 @@ class Executor:
         start = {v: lg[v].qty for v in ("aster", "hl")}
         for _ in range(5):
             lg = store.legs(self.conn, pid)
-            jobs = []
+            venues = []
             for venue in ("aster", "hl"):
                 left = am.floor_qty(amount - abs(start[venue] - lg[venue].qty), step)
                 if left >= step and lg[venue].qty:
-                    jobs.append(self._close_leg(p, venue, left))
-            if not jobs:
+                    venues.append((venue, left))
+            if not venues:
                 break
-            await asyncio.gather(*jobs)
+            res = dict(zip([v for v, _ in venues],
+                           await asyncio.gather(*(self._close_leg_px(p, v, q) for v, q in venues))))
+            if len(res) == 2 and res["aster"][0] > 0 and res["hl"][0] > 0:
+                await self._exit_clip_say(p, min(res["aster"][0], res["hl"][0]), res["aster"][1], res["hl"][1],
+                                          "taker both")
+            else:
+                for v, (q, px) in res.items():
+                    if q > 0:
+                        await self._clip_say(f"🧩 #{pid} {p['key']} exit: closed {q:g} on {v} @ {px:g} "
+                                             f"(other leg not in this round)")
             await asyncio.sleep(1)
         await self._finish_exit(pid, "exit now")
 
     async def _close_leg(self, p, venue: str, qty: float, slip: float | None = None) -> float:
+        return (await self._close_leg_px(p, venue, qty, slip))[0]
+
+    async def _close_leg_px(self, p, venue: str, qty: float, slip: float | None = None) -> tuple[float, float]:
+        """Taker reduce-only close of `qty` on one leg: (qty filled, avg price)."""
         lg = store.legs(self.conn, p["id"])[venue]
         side = "SELL" if lg.qty > 0 else "BUY"
         b = await self.v.book(p, venue)
         if not b or not b.bid:
-            return 0.0
+            return 0.0, 0.0
         cap = am.slip_px(b.touch(side), side, slip if slip is not None else config.EXIT_SLIP_BPS)
         try:
             st = await self.v.t(venue).taker(Venues.sym(p, venue), side, qty, cap, reduce_only=True)
         except AmbiguousOrder as e:
             await self.say(f"🚨 arb #{p['id']} {p['key']}: {venue} close AMBIGUOUS ({e}); check /pos")
-            return 0.0
+            return 0.0, 0.0
         except TradeError as e:
             log.warning("close %s %s: %s", venue, p["key"], e)
-            return 0.0
+            return 0.0, 0.0
         self._fill(p, venue, "exit", side, st.filled, st.avg_price or cap, False, st.order_id)
-        return st.filled
+        return st.filled, st.avg_price or cap
+
+    async def _exit_clip_say(self, p, qty: float, a_px: float, h_px: float, how: str, extra: str = "") -> None:
+        d = p["direction"]
+        ex = am.edge_bps(a_px, h_px, d, "exit")
+        ent = p["entry_edge_bps"]
+        pnl = f" · entry {ent:+.1f}bp → basis P&L {ent + ex:+.1f}bp on this clip" if ent is not None else ""
+        await self._clip_say(f"🧩 #{p['id']} {p['key']} exit clip ({how}): {qty:g} (~${qty * a_px:,.0f}) "
+                             f"{self._sides(d, 'exit')} @ Aster {a_px:g} / HL {h_px:g} → exit edge {ex:+.1f}bp"
+                             f"{pnl}{extra}")
 
     async def run_exit_passive(self, pid: int, target: float | None, qty: float | None) -> None:
         p = store.get(self.conn, pid)
@@ -484,17 +523,20 @@ class Executor:
         order_px = order_qty = seen = 0.0
         last_reprice = 0.0
         unhedged, fails = 0.0, 0
+        maker_px = 0.0
         why = ""
 
         def absorb(st: OrderState) -> None:
-            nonlocal seen, remaining, unhedged
+            nonlocal seen, remaining, unhedged, maker_px
             delta = round(st.filled - seen, 12)
             if delta <= 0:
                 return
             seen = st.filled
+            px = st.avg_price or order_px
             remaining = max(0.0, round(remaining - delta, 12))
+            maker_px = (maker_px * unhedged + px * delta) / (unhedged + delta)
             unhedged = round(unhedged + delta, 12)
-            self._fill(p, m, "exit", m_side, delta, st.avg_price or order_px, True, st.order_id)
+            self._fill(p, m, "exit", m_side, delta, px, True, st.order_id)
 
         async def hedge(force: bool = False) -> None:
             nonlocal unhedged, fails
@@ -506,8 +548,13 @@ class Executor:
             if not force and unhedged * tb.touch(t_side) < config.MIN_HEDGE_NOTIONAL_USD:
                 return
             slip = min(config.EXIT_SLIP_BPS * (1 + fails), config.MAX_HEDGE_SLIP_BPS * 4)
-            got = await self._close_leg(p, t, am.floor_qty(unhedged, step), slip)
+            got, got_px = await self._close_leg_px(p, t, am.floor_qty(unhedged, step), slip)
             unhedged = round(unhedged - got, 12)
+            if got > 0:
+                a_px, h_px = (maker_px, got_px) if m == "aster" else (got_px, maker_px)
+                tgt = f" (target {target:+.1f})" if target is not None else ""
+                await self._exit_clip_say(p, got, a_px, h_px, f"{m} maker{tgt}",
+                                          f" · {remaining + max(unhedged, 0.0):g} to go")
             if unhedged >= step:
                 fails += 1
                 if fails in (3, 10):
