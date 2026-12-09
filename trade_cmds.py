@@ -358,17 +358,29 @@ def cmd_fills(conn, args: list[str]) -> str:
     for v in ("aster", "hl"):
         L = lg[v]
         out.append(f"{v:<5} open {L.qty:+g} @ {L.avg:g} · realised {L.realized:+.2f} · fees {L.fees:.2f}")
-    # Pair each venue's entry fills in order: the edge each hedged clip actually locked in.
-    ent = {v: [(f["qty"], f["price"]) for f in fills if f["venue"] == v and f["phase"] == "entry"] for v in ("aster", "hl")}
-    qa = sum(abs(q) for q, _ in ent["aster"])
-    qh = sum(abs(q) for q, _ in ent["hl"])
-    unw = sum(abs(f["qty"]) for f in fills if f["phase"] == "unwind")
-    if qa and qh:
-        va = sum(abs(q) * px for q, px in ent["aster"]) / qa
-        vh = sum(abs(q) * px for q, px in ent["hl"]) / qh
-        out.append(f"entry fills: Aster {qa:g} @ {va:g}, HL {qh:g} @ {vh:g} → "
-                   f"{am.edge_bps(va, vh, p['direction'], 'enter'):+.1f}bp over all entry fills "
-                   f"(incl. clips later unwound: {unw:g})")
+    # The entry as hedged pairs: replay only entry + unwind fills, unwinds closing the clip they undid (LIFO),
+    # so coins bought/sold back don't count towards the edge — then charge what the unwinds cost.
+    ent = {"aster": store.Leg(), "hl": store.Leg()}
+    unw_q = unw_fee = 0.0
+    for f in fills:
+        if f["phase"] in ("entry", "unwind"):
+            ent[f["venue"]].apply(f["qty"], f["price"], f["fee"], lifo=f["phase"] == "unwind")
+        if f["phase"] == "unwind":
+            unw_q += abs(f["qty"])
+            unw_fee += f["fee"]
+    ea, eh = ent["aster"], ent["hl"]
+    hq = min(abs(ea.qty), abs(eh.qty))
+    if hq and ea.avg and eh.avg:
+        edge = am.edge_bps(ea.avg, eh.avg, p["direction"], "enter")
+        usd = hq * ea.avg
+        out.append(f"entry, hedged pairs: {hq:g} (~${usd:,.0f} a leg) @ Aster {ea.avg:g} / HL {eh.avg:g} → "
+                   f"{edge:+.1f}bp locked")
+        if unw_q:
+            cost = -(ea.realized + eh.realized) + unw_fee
+            cbp = cost / usd * 1e4
+            out.append(f"unwinds: {unw_q:g} unhedged coins bought/sold back, cost ${cost:.2f} (price "
+                       f"${-(ea.realized + eh.realized):.2f} + taker fees ${unw_fee:.2f}) = {cbp:.1f}bp of the "
+                       f"hedged $ → net entry {edge - cbp:+.1f}bp")
     if p["entry_edge_bps"] is not None:
         out.append(f"recorded entry edge {p['entry_edge_bps']:+.1f}bp")
     bal = lg["aster"].qty + lg["hl"].qty

@@ -161,7 +161,10 @@ def test_fills_lists_every_fill_legs_and_edges(tmp_path):
     assert "#1 INIT S.Ast/L.HL OPEN · maker aster · 3 fills" in out
     assert "aster unwind" in out and "+539" in out and " tk " in out
     assert "hedge: legs match" in out
-    assert "incl. clips later unwound: 539" in out and "recorded entry edge -3.1bp" in out
+    # hedged pair 97 @ Aster 0.1568 / HL 0.1567 = +6.4bp; unwind of 539 bought back 0.0002 higher
+    assert "entry, hedged pairs: 97 (~$15 a leg) @ Aster 0.1568 / HL 0.1567 → +6.4bp locked" in out
+    assert "unwinds: 539 unhedged coins bought/sold back, cost $0.14 (price $0.11 + taker fees $0.03)" in out
+    assert "bp of the hedged $ → net entry -" in out and "recorded entry edge -3.1bp" in out
     assert "realised price" in out
     assert tc.cmd_fills(conn, []).startswith("#1 INIT")              # newest by default
 
