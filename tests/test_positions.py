@@ -70,3 +70,21 @@ def test_pos_set_and_clear(tmp_path, monkeypatch):
     assert "saved" in bot._pos_set(["aero", "long", "1580", "0.3113"], rows)
     assert pos.load_manual()["AERO"]["size"] == 1580
     assert "usage" in bot._pos_set(["AERO", "up", "1", "2"], rows)
+
+
+def test_pos_shows_usd_size_and_distance_to_liquidation():
+    st = _hl_state()
+    st["assetPositions"][0]["position"]["liquidationPx"] = "0.4056"      # short: liq above the mark
+    h = pos.hl_legs([st], _fills())["AERO"]
+    assert h.liq_pct == pytest.approx((0.4056 - 493.0 / 1580) / (493.0 / 1580) * 100)
+    a = pos.aster_leg_live({"symbol": "AEROUSDT", "positionAmt": "1580", "entryPrice": "0.3113",
+                            "markPrice": "0.312", "unRealizedProfit": "1.1", "updateTime": T0,
+                            "liquidationPrice": "0.2964"}, [])              # long: liq below, 5% away
+    assert a.liq_pct == pytest.approx(5.0)
+    lines = "\n".join(pos.format_pair("AERO", a, h, None, None, "coin"))
+    assert "$size" in lines and "liq" in lines
+    assert "$493" in lines                                               # each leg's USD size at the mark
+    assert "5%⚠" in lines                                                # under LIQ_WARN_PCT (20%)
+    assert "nearest liquidation: Aster leg, 5.0% away" in lines
+    # No liquidation price reported (well margined / hand-entered): shown as '-'
+    assert pos.Leg("Aster", "X", 1, 1, 1, 0, 0, 0, 0).liq_pct is None

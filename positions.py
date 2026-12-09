@@ -35,10 +35,18 @@ class Leg:
     fees: float             # paid, as a negative number
     opened_ms: int
     source: str = "live"    # "live" | "manual (est.)"
+    liq: float = 0.0        # venue's liquidation price (0 = none reported / not known)
 
     @property
     def notional(self) -> float:
         return abs(self.size) * self.mark
+
+    @property
+    def liq_pct(self) -> float | None:
+        """% the price must move against this leg to liquidate it (long: down to liq, short: up to it)."""
+        if not self.liq or self.liq <= 0 or not self.mark:
+            return None
+        return abs(self.liq - self.mark) / self.mark * 100
 
 
 # ── HL ──
@@ -57,7 +65,8 @@ def hl_legs(states: list[dict], fills: list[dict]) -> dict[str, Leg]:
             fees = -sum(float(f.get("fee") or 0) for f in fills if f["coin"] == coin and f["time"] >= opened)
             mark = float(p["positionValue"]) / abs(size)
             out[coin] = Leg("HL", coin, size, float(p["entryPx"]), mark, float(p["unrealizedPnl"]),
-                            -float((p.get("cumFunding") or {}).get("sinceOpen") or 0), fees, opened)
+                            -float((p.get("cumFunding") or {}).get("sinceOpen") or 0), fees, opened,
+                            liq=float(p.get("liquidationPx") or 0))
     return out
 
 
@@ -78,7 +87,8 @@ def aster_leg_live(pos: dict, income: list[dict]) -> Leg:
     fees = sum(float(i["income"]) for i in income if i.get("incomeType") == "COMMISSION")
     opened = int(pos.get("updateTime") or 0)
     return Leg("Aster", pos["symbol"], float(pos["positionAmt"]), float(pos["entryPrice"]),
-               float(pos["markPrice"]), float(pos["unRealizedProfit"]), funding, fees, opened)
+               float(pos["markPrice"]), float(pos["unRealizedProfit"]), funding, fees, opened,
+               liq=float(pos.get("liquidationPrice") or 0))
 
 
 def aster_leg_manual(rec: dict, mark: float, prints: list[tuple[int, float]], kind: str) -> Leg:
@@ -152,6 +162,10 @@ def _px(x: float) -> str:
     return f"{x:.6g}"
 
 
+def _usd(x: float) -> str:
+    return f"${x / 1e3:.1f}k" if x >= 10_000 else f"${x:,.0f}"
+
+
 def format_pair(key: str, a: Leg | None, h: Leg | None, row: dict | None, books: dict | None,
                 kind: str) -> list[str]:
     legs = [x for x in (a, h) if x]
@@ -159,17 +173,24 @@ def format_pair(key: str, a: Leg | None, h: Leg | None, row: dict | None, books:
     title = {1: "short Aster / long HL", -1: "long Aster / short HL"}[d]
     opened = min((x.opened_ms for x in legs if x.opened_ms), default=0)
     lines = [f"{key} — {title} · open {_ago(opened)}"]
-    lines.append(f"{'':<6}{'size':>9}{'entry':>10}{'mark':>10}{'uPnL':>8}{'fund':>7}{'fees':>7}")
+    lines.append(f"{'':<6}{'size':>9}{'$size':>8}{'entry':>10}{'mark':>10}{'liq':>7}{'uPnL':>8}{'fund':>7}"
+                 f"{'fees':>7}")
     for x in legs:
         tag = "" if x.source == "live" else " *"
-        lines.append(f"{x.venue:<6}{x.size:>+9.6g}{_px(x.entry):>10}{_px(x.mark):>10}{x.upnl:>+8.2f}"
-                     f"{x.funding:>+7.2f}{x.fees:>+7.2f}{tag}")
+        lp = x.liq_pct
+        liq = "-" if lp is None else f"{lp:.0f}%" + ("⚠" if lp < config.LIQ_WARN_PCT else "")
+        lines.append(f"{x.venue:<6}{x.size:>+9.6g}{_usd(x.notional):>8}{_px(x.entry):>10}{_px(x.mark):>10}"
+                     f"{liq:>7}{x.upnl:>+8.2f}{x.funding:>+7.2f}{x.fees:>+7.2f}{tag}")
     if not a or not h:
         missing = "Aster" if not a else "HL"
         lines.append(f"⚠ no {missing} leg found: unhedged"
                      + (" (no Aster sub-account API wallet: add it by hand with /pos set)" if not a else ""))
     up, fu, fe = (sum(x.upnl for x in legs), sum(x.funding for x in legs), sum(x.fees for x in legs))
     lines.append(f"total: uPnL {up:+.2f} · funding {fu:+.2f} · fees {fe:+.2f} · P&L {up + fu + fe:+.2f}")
+    near = min(((x.liq_pct, x.venue) for x in legs if x.liq_pct is not None), default=None)
+    size = max(x.notional for x in legs)
+    lines.append(f"size ~${size:,.0f} a leg"
+                 + (f" · nearest liquidation: {near[1]} leg, {near[0]:.1f}% away" if near else ""))
     if a and h:
         if abs(abs(a.size) - abs(h.size)) > 1e-9 * max(abs(a.size), 1):
             lines.append(f"⚠ legs differ in size: Aster {a.size:+.6g} vs HL {h.size:+.6g}")
