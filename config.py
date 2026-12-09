@@ -68,6 +68,9 @@ LIQ_WARN_PCT = _f("LIQ_WARN_PCT", 20)                      # alert when mark is 
 LIQ_DANGER_PCT = _f("LIQ_DANGER_PCT", 10)
 STOP_BEFORE_LIQ_PCT = _f("STOP_BEFORE_LIQ_PCT", 5)         # protective stop this % short of the liq price
 EXIT_ALERT_MIN_HISTORY_H = _f("EXIT_ALERT_MIN_HISTORY_H", 12)
+# the exit-opportunity alert also needs the basis gain from closing (entry + exit edge - exit fees)
+# to be worth at least this many days of the funding the position currently earns
+EXIT_ALERT_FUNDING_DAYS = _f("EXIT_ALERT_FUNDING_DAYS", 2.5)
 
 # ── Funding-arb screener ──
 FUNDING_SCAN_SECONDS = float(os.environ.get("FUNDING_SCAN_SECONDS", "60"))

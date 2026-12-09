@@ -61,6 +61,16 @@ def fee_rate(venue: str, maker: bool, kind: str) -> float:
     return config.HL_TAKER_FEE_STOCK if kind == "stock" else config.HL_TAKER_FEE
 
 
+def exit_worth(entry_bp: float, exit_bp: float, fee_bp: float, gap_h: float, d: int, days: float
+               ) -> tuple[float, float, bool]:
+    """Is closing now worth more than holding? gain = basis P&L locked in by closing (entry + exit edge,
+    less exit fees); need = `days` of the funding the position currently earns (gap_h is the hourly
+    Aster-HL gap, earned at gap_h * d; funding against us means need 0). Returns (gain, need, ok)."""
+    gain = entry_bp + exit_bp - fee_bp
+    need = max(0.0, gap_h * d) * 24 * days * 1e4
+    return gain, need, gain >= need
+
+
 def common_step(a_step: float, h_step: float) -> float:
     """Both legs trade the same coin count: use the coarser grid (steps are powers of ten)."""
     return max(a_step, h_step)

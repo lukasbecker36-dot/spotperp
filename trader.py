@@ -345,15 +345,24 @@ class Trader:
         except (FileNotFoundError, ValueError):
             stats = {}
         lg_series = basis.legs(d)
+        row = _snapshot_row(p["key"])
+        gap_h = (row or {}).get("gap_now_h") or 0.0
+        entry = p["entry_edge_bps"] or 0.0
+        k = p["kind"]
+        fee_tt = (am.fee_rate("aster", False, k) + am.fee_rate("hl", False, k)) * 1e4
+        fee_mk = (am.fee_rate("aster", m == "aster", k) + am.fee_rate("hl", m == "hl", k)) * 1e4
         fired = []
         if (stats.get("hours") or 0) >= config.EXIT_ALERT_MIN_HISTORY_H:
             p90_tt = (basis.edge_pcts((stats.get(lg_series["exit_tt"]) or {}).get("24h"), "exit_tt", d) or [None] * 3)[2]
             p90_mk = (basis.edge_pcts((stats.get(lg_series["exit_mk"]) or {}).get("24h"), "exit_mk", d) or [None] * 3)[2]
-            if p90_tt is not None and tt >= p90_tt:
-                fired.append(f"T/T exit edge {tt:+.1f}bp is at its 24h p90 ({p90_tt:+.1f})")
-            if p90_mk is not None and mk >= p90_mk:
-                fired.append(f"maker exit edge {mk:+.1f}bp is at its 24h p90 ({p90_mk:+.1f})")
-        row = _snapshot_row(p["key"])
+            for name, edge, p90, fee in (("T/T", tt, p90_tt, fee_tt), ("maker", mk, p90_mk, fee_mk)):
+                if p90 is None or edge < p90:
+                    continue
+                gain, need, ok = am.exit_worth(entry, edge, fee, gap_h, d, config.EXIT_ALERT_FUNDING_DAYS)
+                if ok:
+                    fired.append(f"{name} exit edge {edge:+.1f}bp is at its 24h p90 ({p90:+.1f}); closing locks "
+                                 f"{gain:+.1f}bp of basis after fees vs {need:.1f}bp = "
+                                 f"{config.EXIT_ALERT_FUNDING_DAYS:g}d of funding at the current gap")
         if row and row.get("gap_24h_h") is not None and row["gap_now_h"] * d < 0 and row["gap_24h_h"] * d < 0:
             if self._once(f"fundflip-{p['id']}", 6 * 3600):
                 await self.n.alert(f"↘️ arb #{p['id']} {p['key']}: funding has turned against the position "

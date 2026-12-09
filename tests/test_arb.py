@@ -38,6 +38,17 @@ def test_hedge_cap_keeps_the_floor():
     assert am.clamp_cap(200.0, 100.0, "BUY", 50) == pytest.approx(100.5)
 
 
+def test_exit_worth_needs_days_of_funding():
+    # AERO-like: long Aster / short HL (d=-1), gap -55%/yr -> earning ~15bp/day
+    gap_h = -0.55 / 8760
+    gain, need, ok = am.exit_worth(4.4, -13.0, 5.0, gap_h, -1, 2.5)
+    assert round(gain, 1) == -13.6 and round(need, 1) == 37.7 and not ok
+    assert am.exit_worth(4.4, 40.0, 5.0, gap_h, -1, 2.5)[2]
+    # funding against the position: any positive basis gain is enough
+    g, n, ok = am.exit_worth(4.4, -3.0, 1.0, -gap_h, -1, 2.5)
+    assert g == pytest.approx(0.4) and n == 0 and ok
+
+
 def test_stop_trigger_and_liq_distance():
     assert am.stop_trigger(110.0, 100.0, 5) == pytest.approx(104.5)        # short: liq above
     assert am.stop_trigger(90.0, 100.0, 5) == pytest.approx(94.5)          # long: liq below
