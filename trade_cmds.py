@@ -20,7 +20,8 @@ import store
 TRADE_HELP = """— trading (live, the two arb sub-accounts) —
 /enter SYMBOL NOTIONAL [min_edge] [maker=hl|aster] [lev=N] [mins=N] [long|short] — maker entry: rest on the maker venue, hedge every fill with an IOC on the other. min_edge = basis edge floor in bp (+ = in your favour; default {floor:g}). maker defaults to hl (ENTRY_DEFAULT_MAKER), adds too; maker=aster to rest on Aster. Direction defaults to the funding gap's (long/short = the Aster side). New entries are ISOLATED margin on both legs at lev=N (default {lev}x). On a pair already held (OPEN) it ADDS NOTIONAL to that position, same direction, keeping its margin and leverage.
 /exit ID|SYMBOL now [qty] — taker close both legs (qty: coins or $500; omit = all)
-/exit ID|SYMBOL passive [target_bp] [qty] — maker close on the maker venue, hedged per fill; rests only while the exit edge ≥ target
+/exit ID|SYMBOL passive [target_bp] [qty] [maker=hl|aster] — maker close on the maker venue, hedged per fill; rests only while the exit edge ≥ target + 2bp
+  add at=window (the hour before Aster's next settlement), at=15:00 (UTC) or at=+90m to SCHEDULE an exit (now or passive): the trader starts it then and alerts you
 /cancel ID|SYMBOL — stop a working entry or exit
 /adopt SYMBOL [maker=hl|aster] — manage a pair already open on the sub-accounts
 /stops — every position's stops (trigger, size, liq, last verified) · /stops ID|SYMBOL on|off — protective stops {stop:g}% short of liquidation on both legs (on by default), kept right by the trader: re-armed on adds/reduces and margin top-ups, re-placed if gone from the venue
@@ -146,8 +147,45 @@ def _isnum(s: str) -> bool:
         return False
 
 
+SCHED_KEY = "sched-exit-{}"
+
+
+def resolve_at(tok: str, row: dict | None, direction: int, now_ms: int | None = None) -> int:
+    """at= for a scheduled exit, as epoch ms: 'window' = the hour before Aster's next settlement (after HL's
+    last hourly payment before it; now if already inside), 'HH:MM' = next time that UTC clock time comes
+    round, '+90m' / '+2h' = from now. ValueError if it can't be read."""
+    now_ms = store.now_ms() if now_ms is None else now_ms
+    t = tok.strip().lower()
+    if t == "window":
+        if not row or not row.get("next_aster_ms"):
+            raise ValueError("no Aster settlement time for this pair yet")
+        return max(now_ms, int(row["next_aster_ms"]) - 3_600_000)
+    if t.startswith("+") and t[-1] in "mh" and _isnum(t[1:-1]):
+        return now_ms + int(float(t[1:-1]) * (60_000 if t[-1] == "m" else 3_600_000))
+    if ":" in t:
+        hh, mm = t.removesuffix("utc").split(":")
+        h, m = int(hh), int(mm)
+        if not (0 <= h < 24 and 0 <= m < 60):
+            raise ValueError(f"bad time {tok}")
+        day = now_ms - now_ms % 86_400_000
+        at = day + (h * 60 + m) * 60_000
+        return at if at > now_ms else at + 86_400_000
+    raise ValueError(f"at= takes window, HH:MM (UTC) or +90m/+2h, not {tok}")
+
+
+def scheduled_exit(conn, pid: int) -> dict | None:
+    return store.kv_get(conn, SCHED_KEY.format(pid)) or None
+
+
+def _when(ms: int) -> str:
+    mins = (ms - store.now_ms()) / 60_000
+    return (time.strftime("%H:%M UTC", time.gmtime(ms / 1000))
+            + (f" (in {mins:.0f}m)" if mins < 120 else f" (in {mins / 60:.1f}h)"))
+
+
 async def cmd_exit(conn, args: list[str], find_row, rows) -> str:
-    usage = "usage: /exit ID|SYMBOL now [qty] | passive [target_bp] [qty] [maker=hl|aster] | cancel"
+    usage = ("usage: /exit ID|SYMBOL now [qty] | passive [target_bp] [qty] [maker=hl|aster] [at=window|HH:MM|+90m]"
+             " | cancel")
     args, kv = _kv_args(args)
     maker = kv.get("maker", "").lower() or None
     if maker not in (None, "hl", "aster"):
@@ -159,22 +197,36 @@ async def cmd_exit(conn, args: list[str], find_row, rows) -> str:
         return f"no active managed position {args[0]} (/orders)"
     mode = args[1].lower()
     if mode == "cancel":
-        return await _queue_and_wait(conn, "cancel", pid=p["id"])
+        sched = scheduled_exit(conn, p["id"])
+        store.kv_set(conn, SCHED_KEY.format(p["id"]), None)
+        res = await _queue_and_wait(conn, "cancel", pid=p["id"])
+        return res + (f" · scheduled exit for {_when(sched['at'])} dropped" if sched else "")
     row = find_row(rows, p["key"])
     try:
         if mode == "now":
-            qty = _qty(args[2] if len(args) > 2 else None, row)
-            return f"#{p['id']} {p['key']}: " + await _queue_and_wait(conn, "exit", pid=p["id"], mode="now", qty=qty)
-        if mode == "passive":
+            a = {"mode": "now", "qty": _qty(args[2] if len(args) > 2 else None, row)}
+        elif mode == "passive":
             rest = args[2:]
             target = float(rest[0]) if rest and _isnum(rest[0]) and not rest[0].startswith("$") else None
             qty = _qty(rest[1] if target is not None and len(rest) > 1 else
                        (rest[0] if rest and target is None else None), row)
-            return f"#{p['id']} {p['key']}: " + await _queue_and_wait(conn, "exit", pid=p["id"], mode="passive",
-                                                                       target=target, qty=qty, maker=maker)
+            a = {"mode": "passive", "target": target, "qty": qty, "maker": maker}
+        else:
+            return usage
+        if "at" in kv:
+            at = resolve_at(kv["at"], row, p["direction"])
+            if at > store.now_ms() + 30_000:
+                store.kv_set(conn, SCHED_KEY.format(p["id"]), {**a, "at": at, "made": store.now_ms()})
+                what = ("taker exit (now)" if a["mode"] == "now" else
+                        "passive exit" + (f" target {a['target']:+g}bp" if a["target"] is not None else " (any edge)")
+                        + (f" resting on {maker.upper()}" if maker else ""))
+                warn = ("" if a["mode"] == "now" or a["target"] is not None else
+                        " — no target: it will rest at ANY edge; give one to keep the protections")
+                return (f"#{p['id']} {p['key']}: {what} scheduled for {_when(at)}. The trader starts it then and "
+                        f"alerts you; /orders shows it, /exit {p['id']} cancel drops it.{warn}")
+        return f"#{p['id']} {p['key']}: " + await _queue_and_wait(conn, "exit", pid=p["id"], **a)
     except ValueError as e:
         return f"{usage} ({e})"
-    return usage
 
 
 def stops_overview(conn) -> str:
@@ -358,7 +410,7 @@ def cmd_orders(conn, rows: list[dict] | None = None, bstats_all: dict | None = N
     # Only what has an order working: entries (pending/entering) and exits. Positions just sitting OPEN
     # with nothing working are listed by id at the end — /pos shows them.
     working = [p for p in rows if p["state"] in (store.PENDING, store.ENTERING, store.EXITING)
-               or p["exit_mode"] or p["id"] in busy]
+               or p["exit_mode"] or p["id"] in busy or scheduled_exit(conn, p["id"])]
     idle = [p for p in rows if p not in working]
     out = [head]
     if not working:
@@ -371,7 +423,14 @@ def cmd_orders(conn, rows: list[dict] | None = None, bstats_all: dict | None = N
         edge = f" edge {p['entry_edge_bps']:+.1f}bp" if p["entry_edge_bps"] is not None else ""
         out.append(f"#{p['id']} {p['key']} {d} {p['state']}{work}: Aster {lg['aster'].qty:+g} / HL {lg['hl'].qty:+g}"
                    f"{edge} · {', '.join(flags)}")
-        if p["state"] == store.EXITING or p["exit_mode"]:
+        sched = scheduled_exit(conn, p["id"])
+        if sched:
+            tg = sched.get("target")
+            out.append(f"  ⏰ scheduled: {'taker exit' if sched['mode'] == 'now' else 'passive exit'}"
+                       + (f" target {tg:+g}bp" if tg is not None else "")
+                       + (f" on {sched['maker'].upper()}" if sched.get("maker") else "")
+                       + f" at {_when(sched['at'])}")
+        if p["state"] == store.EXITING or p["exit_mode"] or sched:
             out += exit_view(p, snap_rows.get(p["key"]), (bstats_all or {}).get(p["key"]))
         elif p["state"] in (store.PENDING, store.ENTERING):
             out += entry_view(p, snap_rows.get(p["key"]), (bstats_all or {}).get(p["key"]))

@@ -305,6 +305,8 @@ class Trader:
             lg = store.legs(self.conn, p["id"])
             managed_a[p["aster_symbol"]] = managed_a.get(p["aster_symbol"], 0) + lg["aster"].qty
             managed_h[p["hl_coin"]] = managed_h.get(p["hl_coin"], 0) + lg["hl"].qty
+            if p["state"] == store.OPEN:
+                await self._run_scheduled_exit(p)
             if p["state"] != store.OPEN or self.ex.busy(p["id"]):
                 continue
             step = self.v.step(p)
@@ -325,6 +327,30 @@ class Trader:
         if unmanaged and self._once("unmanaged-" + ",".join(sorted(unmanaged)), 86400):
             await self.n.alert("ℹ️ positions on the arb sub-accounts the trader doesn't manage: "
                                + ", ".join(sorted(unmanaged)) + ". /adopt SYMBOL to bring a pair under management.")
+
+    async def _run_scheduled_exit(self, p) -> None:
+        """Start an /exit ... at=... once its time has come (checked every guard pass)."""
+        key = f"sched-exit-{p['id']}"
+        s = store.kv_get(self.conn, key)
+        if not s or time.time() * 1000 < s["at"]:
+            return
+        store.kv_set(self.conn, key, None)
+        if self.ex.busy(p["id"]):
+            await self.n.alert(f"⚠️ arb #{p['id']} {p['key']}: the scheduled exit is due but an entry/exit is still "
+                               f"working — not started. /exit {p['id']} cancel, then /exit again.")
+            return
+        if s["mode"] == "now":
+            self.ex.spawn(p["id"], self.ex.run_exit_now(p["id"], s.get("qty")))
+            what = "taker exit"
+        else:
+            if s.get("maker"):
+                store.update(self.conn, p["id"], maker=s["maker"])
+            self.ex.spawn(p["id"], self.ex.run_exit_passive(p["id"], s.get("target"), s.get("qty")))
+            what = ("passive exit" + (f" target {s['target']:+g}bp" if s.get("target") is not None else "")
+                    + (f" resting on {s['maker'].upper()}" if s.get("maker") else ""))
+        store.journal(self.conn, f"#{p['id']} scheduled {what} started")
+        await self.n.alert(f"⏰ arb #{p['id']} {p['key']}: scheduled {what} started. /orders to follow it, "
+                           f"/exit {p['id']} cancel to stop.")
 
     async def _one_leg_gone(self, p, lg, va: float, vh: float, step: float) -> bool:
         """One leg flat on its venue while the bot holds it and the other leg is still open: the stop fired or

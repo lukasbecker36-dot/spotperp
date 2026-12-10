@@ -284,3 +284,69 @@ async def test_exit_passive_takes_a_maker_venue(tmp_path, monkeypatch):
     a = json.loads(out.split(": ", 1)[1])
     assert a["mode"] == "passive" and a["target"] == 0.0 and a["maker"] == "hl"
     assert "usage" in await tc.cmd_exit(conn, [str(pid), "passive", "maker=x"], find_row, [ROW])
+
+
+async def test_scheduled_exit_resolve_store_show_and_cancel(tmp_path, monkeypatch):
+    conn = store.connect(tmp_path / "t.db")
+    calls = []
+
+    async def q(conn, cmd, wait_s=6.0, **a):
+        calls.append((cmd, a))
+        return "ok"
+    monkeypatch.setattr(tc, "_queue_and_wait", q)
+    now = 1_800_000_000_000 - 1_800_000_000_000 % 86_400_000 + 14 * 3_600_000 + 20 * 60_000   # 14:20 UTC
+    row = dict(ROW, next_aster_ms=now + 100 * 60_000)                                         # 16:00
+    assert tc.resolve_at("window", row, 1, now) == now + 40 * 60_000                         # 15:00
+    assert tc.resolve_at("15:00", row, 1, now) == now + 40 * 60_000
+    assert tc.resolve_at("14:00", row, 1, now) == now + (24 * 60 - 20) * 60_000              # tomorrow
+    assert tc.resolve_at("+90m", row, 1, now) == now + 90 * 60_000
+    row_in = dict(row, next_aster_ms=now + 30 * 60_000)
+    assert tc.resolve_at("window", row_in, 1, now) == now                                    # already inside
+    pid = store.create(conn, key="AERO", aster_symbol="AEROUSDT", hl_coin="AERO", kind="coin", direction=1,
+                       maker="hl", state=store.OPEN, target_notional=300.0)
+    out = await tc.cmd_exit(conn, [str(pid), "passive", "10", "maker=aster", "at=+2h"], find_row, [ROW])
+    assert "passive exit target +10bp resting on ASTER scheduled for" in out and not calls
+    s = tc.scheduled_exit(conn, pid)
+    assert s["mode"] == "passive" and s["target"] == 10.0 and s["maker"] == "aster"
+    orders = tc.cmd_orders(conn, [ROW], {})
+    assert "⏰ scheduled: passive exit target +10bp on ASTER at" in orders
+    out = await tc.cmd_exit(conn, [str(pid), "cancel"], find_row, [ROW])
+    assert "scheduled exit for" in out and tc.scheduled_exit(conn, pid) is None
+    assert "no target: it will rest at ANY edge" in await tc.cmd_exit(conn, [str(pid), "passive", "at=+1h"],
+                                                                         find_row, [ROW])
+    assert "usage" in await tc.cmd_exit(conn, [str(pid), "passive", "5", "at=soon"], find_row, [ROW])
+
+
+async def test_trader_starts_a_due_scheduled_exit(tmp_path):
+    import trader as trmod
+    conn = store.connect(tmp_path / "t.db")
+    pid = store.create(conn, key="AERO", aster_symbol="AEROUSDT", hl_coin="AERO", kind="coin", direction=1,
+                       maker="hl", state=store.OPEN, target_notional=300.0)
+    started, alerts = [], []
+
+    class Ex:
+        def busy(self, pid):
+            return False
+
+        def spawn(self, pid, coro):
+            started.append(pid)
+            coro.close()
+
+        async def run_exit_passive(self, pid, target, qty):
+            pass
+
+    class N:
+        async def alert(self, m):
+            alerts.append(m)
+    t = trmod.Trader.__new__(trmod.Trader)
+    t.conn, t.ex, t.n = conn, Ex(), N()
+    store.kv_set(conn, f"sched-exit-{pid}", {"mode": "passive", "target": 10.0, "qty": None, "maker": "aster",
+                                             "at": store.now_ms() + 60_000})
+    await t._run_scheduled_exit(store.get(conn, pid))
+    assert not started                                           # not due yet
+    store.kv_set(conn, f"sched-exit-{pid}", {"mode": "passive", "target": 10.0, "qty": None, "maker": "aster",
+                                             "at": store.now_ms() - 1})
+    await t._run_scheduled_exit(store.get(conn, pid))
+    assert started == [pid] and store.get(conn, pid)["maker"] == "aster"
+    assert "scheduled passive exit target +10bp resting on ASTER started" in alerts[0]
+    assert tc.scheduled_exit(conn, pid) is None                  # one-shot
