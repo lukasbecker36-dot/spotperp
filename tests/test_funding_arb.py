@@ -517,8 +517,9 @@ async def test_window_entry_for_a_settlement_that_pays(tmp_path, monkeypatch):
     assert r.direction == -1
     r.next_aster_ms = now + 150 * 60_000
     d = r.to_dict()
-    out = await tc.cmd_enter(conn, ["XYZ", "500", "at=window"], lambda rows, q: d, [d])
+    out = await tc.cmd_enter(conn, ["XYZ", "500", "-20", "at=window"], lambda rows, q: d, [d])
     s = store.kv_get(conn, "sched-enter-XYZ")
+    assert "floor -20bp" in out and s["args"]["min_edge"] == -20.0
     assert "scheduled for" in out and "the hour before Aster settles" in out and "pays long Aster / short HL +16.0bp" in out
     assert s["window"] and s["at"] == pytest.approx(r.next_aster_ms - 3_600_000, abs=1000)
     assert s["args"]["minutes"] == pytest.approx(59, abs=0.2) and not queued

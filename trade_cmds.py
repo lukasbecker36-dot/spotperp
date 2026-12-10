@@ -80,6 +80,11 @@ def _pair_args(row: dict) -> dict:
 SCHED_ENTER_KEY = "sched-enter-{}"
 
 
+def _floor_txt(a: dict) -> str:
+    f = a.get("min_edge")
+    return f"{f:+g}bp" if f is not None else f"{config.ENTRY_DEFAULT_MIN_EDGE_BPS:+g}bp (default)"
+
+
 async def _gated(conn, cmd: str, a: dict, row: dict, direction: int, kv: dict, force: bool) -> tuple[str | None, str | None]:
     """Queue an entry/add — unless Aster's next settlement CHARGES this direction within
     ASTER_FUNDING_SOON_MINUTES (UMA #12 entered 9 minutes before one), or at= schedules it.
@@ -108,7 +113,8 @@ async def _gated(conn, cmd: str, a: dict, row: dict, direction: int, kv: dict, f
                      {"cmd": cmd, "args": a, "at": at, "made": store.now_ms(), "window": True,
                       "direction": direction, "settle_ms": settle})
         return None, (f"{row['key']}: {'add' if cmd == 'add' else 'entry'} of ${a['notional']:,.0f} a leg "
-                      f"({_dir(direction)}) scheduled for {_when(at)}, the hour before Aster settles.{note} "
+                      f"({_dir(direction)}, floor {_floor_txt(a)}) scheduled for {_when(at)}, the hour before "
+                      f"Aster settles.{note} "
                       f"If the rate no longer pays you by then it won't start. /orders shows it, "
                       f"/cancel {row['key']} drops it.")
     if "at" in kv:
@@ -124,7 +130,8 @@ async def _gated(conn, cmd: str, a: dict, row: dict, direction: int, kv: dict, f
         store.kv_set(conn, SCHED_ENTER_KEY.format(row["key"]), {"cmd": cmd, "args": a, "at": at,
                                                                   "made": store.now_ms()})
         return None, (f"{row['key']}: {'add' if cmd == 'add' else 'entry'} of ${a['notional']:,.0f} a leg "
-                      f"({_dir(direction)}) scheduled for {_when(at)}. The trader starts it then and alerts you; "
+                      f"({_dir(direction)}, floor {_floor_txt(a)}) scheduled for {_when(at)}. The trader starts it "
+                      f"then and alerts you; "
                       f"/orders shows it, /cancel {row['key']} drops it.")
     if s and s["soon"] and s["bp"] < 0 and not force:
         after = time.strftime("%H:%M UTC", time.gmtime((int(row["next_aster_ms"]) + 120_000) / 1000))
