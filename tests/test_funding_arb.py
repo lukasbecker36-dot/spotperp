@@ -107,6 +107,7 @@ def _snap(tmp_path, monkeypatch, rows):
                              "settings": {"alerts": True, "min_apr": 0.25, "min_vol": 5e5}}))
     monkeypatch.setattr(config, "FUNDING_SNAPSHOT_FILE", p)
     monkeypatch.setattr(config, "BASIS_STATS_FILE", tmp_path / "nobasis.json")
+    monkeypatch.setattr(config, "TRADE_DB_FILE", tmp_path / "trades.db")
 
 
 async def test_bot_screen_and_pair(tmp_path, monkeypatch):
@@ -422,3 +423,36 @@ async def test_enter_reply_warns_about_a_near_aster_charge(tmp_path, monkeypatch
     d = r.to_dict()
     out = await tc.cmd_enter(store.connect(tmp_path / "t.db"), ["XYZ", "300"], lambda rows, q: d, [d])
     assert "entering XYZ short Aster / long HL" in out and "⚠️ ASTER FUNDING CHARGES YOU -4.0bp" in out
+
+
+def test_exit_timing_after_funding_flips(monkeypatch):
+    monkeypatch.setattr(config, "FUNDING_TIMING_HEADSUP_MINUTES", 60)
+    monkeypatch.setattr(config, "FUNDING_TIMING_AFTER_MINUTES", 20)
+    now = int(time.time() * 1000)
+    # Held short Aster / long HL (UMA): Aster -0.1222%/4h CHARGES the short 122bp, HL -0.264%/h... per hour
+    # 26.4bp paid to the long -> next 4h nets -122 + 105.6 = -16.6bp: get out after HL's last hour.
+    r = _row(interval=4.0)
+    r.aster_now_h, r.hl_now_h, r.aster_interval_h = -0.01222 / 4, -0.00264, 4.0
+    d = r.to_dict()
+    d["next_aster_ms"] = now + 150 * 60_000
+    assert fa.exit_timing(d, 1, now) is None                       # 2.5h out: too early to say anything
+    d["next_aster_ms"] = now + 100 * 60_000
+    t = fa.exit_timing(d, 1, now)
+    assert t["case"] == "A" and t["phase"] == "headsup" and "the next 4h nets -16.6bp" in t["text"]
+    assert "get out between" in t["text"]
+    d["next_aster_ms"] = now + 40 * 60_000
+    t = fa.exit_timing(d, 1, now)
+    assert t["phase"] == "window" and "EXIT WINDOW OPEN" in t["text"] and "dodges the -122.2bp charge" in t["text"]
+    # HL paying more than Aster charges: funding still nets positive -> no alert.
+    d["hl_now_h"] = -0.004
+    assert fa.exit_timing(d, 1, now) is None
+    # Mirror (case B): Aster PAYS the held side at settlement, HL charges hourly, nets negative.
+    d.update(hl_now_h=0.004, aster_now_h=0.0008 / 4)              # +8bp at settlement, -40bp/h on HL
+    d["next_aster_ms"] = now + 30 * 60_000
+    t = fa.exit_timing(d, 1, now)
+    assert t["case"] == "B" and t["phase"] == "headsup" and "Hold through" in t["text"]
+    d["next_aster_ms"] = now + (4 * 60 - 5) * 60_000             # settled 5 minutes ago
+    t = fa.exit_timing(d, 1, now)
+    assert t["phase"] == "now" and "EXIT NOW" in t["text"]
+    d.update(aster_now_h=-0.0008 / 4)                              # both against
+    assert fa.exit_timing(d, 1, now)["case"] == "C"

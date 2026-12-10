@@ -659,3 +659,38 @@ async def test_stop_guard_rearms_on_size_liq_move_and_missing_order(tmp_path, mo
     import trade_cmds as tc
     out = tc.stops_overview(conn)
     assert "XYZ aster: stop 1.425 for 1500 · liq 1.5" in out and "XYZ hl: stop 0.4725 for 1500" in out
+
+
+async def test_trader_sends_the_funding_exit_window_once_per_settlement(tmp_path, monkeypatch):
+    import json as _json
+    import time as _time
+    import trader as trmod
+    now = int(_time.time() * 1000)
+    row = {"key": "XYZ", "aster_now_h": -0.01222 / 4, "hl_now_h": -0.00264, "aster_interval_h": 4.0,
+           "next_aster_ms": now + 40 * 60_000, "gap_now_h": 0.0, "gap_24h_h": None}
+    snap = tmp_path / "snap.json"
+    snap.write_text(_json.dumps({"rows": [row]}))
+    monkeypatch.setattr(config, "FUNDING_SNAPSHOT_FILE", snap)
+    monkeypatch.setattr(config, "BASIS_STATS_FILE", tmp_path / "none.json")
+    conn = store.connect(tmp_path / "t.db")
+    pid = store.create(conn, key="XYZ", aster_symbol="XYZUSDT", hl_coin="XYZ", kind="coin", direction=1,
+                       maker="hl", state=store.OPEN, target_notional=300.0, entry_edge_bps=5.0)
+    books = FakeBooks()
+    books.set("hl", "XYZ", 100.0, 100.02)
+    books.set("aster", "XYZUSDT", 99.98, 100.0)
+    alerts = []
+
+    class N:
+        async def alert(self, m):
+            alerts.append(m)
+
+    class Ex:
+        def busy(self, pid):
+            return False
+    t = trmod.Trader.__new__(trmod.Trader)
+    t.conn, t.books, t.n, t.flags, t.ex = conn, books, N(), {}, Ex()
+    await t._exit_alerts(store.get(conn, pid))
+    await t._exit_alerts(store.get(conn, pid))
+    win = [a for a in alerts if "EXIT WINDOW OPEN" in a]
+    assert len(win) == 1 and f"arb #{pid} XYZ" in win[0] and f"/exit {pid} passive TARGET" in win[0]
+    assert "Exit edge now: maker" in win[0]

@@ -26,6 +26,7 @@ import aiohttp
 import arbmath as am
 import basis
 import config
+import funding_arb as fa
 import positions as posmod
 import store
 from arb import Executor, Venues
@@ -476,6 +477,18 @@ class Trader:
                     fired.append(f"{name} exit edge {edge:+.1f}bp is at its 24h p90 ({p90:+.1f}); closing locks "
                                  f"{gain:+.1f}bp of basis after fees vs {need:.1f}bp = "
                                  f"{config.EXIT_ALERT_FUNDING_DAYS:g}d of funding at the current gap")
+        if row:
+            timing = fa.exit_timing(row, d)
+            if timing and self._once(f"ftiming-{p['id']}-{timing['key']}", 6 * 3600):
+                p50 = (basis.maker_pcts(stats, d, "exit")[0] or [None] * 3)[1]
+                cost = (f" Exit edge now: maker {mk:+.1f}bp, T/T {tt:+.1f}bp"
+                        + (f" (maker 24h median {p50:+.1f}): leaving now costs {p50 - mk:.1f}bp more than a "
+                           f"typical exit — worth it only if that's less than what the timing saves"
+                           if p50 is not None and mk < p50 else ""))
+                how = (f"/exit {p['id']} passive TARGET (it must finish in the window; an unfilled rest is cheaper "
+                       f"to hold through than a taker exit far below the median), or /exit {p['id']} now"
+                       if timing["phase"] != "headsup" else f"/orders for the exit edge; /pair {p['key']}")
+                await self.n.alert(f"arb #{p['id']} {p['key']}: {timing['text']}{cost}. {how}.")
         if row and row.get("gap_24h_h") is not None and row["gap_now_h"] * d < 0 and row["gap_24h_h"] * d < 0:
             if self._once(f"fundflip-{p['id']}", 6 * 3600):
                 await self.n.alert(f"↘️ arb #{p['id']} {p['key']}: funding has turned against the position "

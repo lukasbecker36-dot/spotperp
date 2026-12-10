@@ -344,6 +344,53 @@ def settlement_line(s: dict | None, always: bool = False) -> str:
     return f"{head} +{s['bp']:.1f}bp ({s['interval']:g}h worth, at today's rate) {when}{tail}"
 
 
+def exit_timing(row, direction: int, now_ms: int | None = None) -> dict | None:
+    """When funding has turned against a HELD position, the best moment to get out, given that Aster settles
+    a whole interval at once and HL pays every hour (to whoever holds on the hour):
+
+      A  Aster CHARGES you at its next settlement, HL PAYS you hourly, and the next interval nets negative:
+         keep collecting HL's hours, exit after HL's last payment before the settlement (the hour before it).
+      B  Aster PAYS you at its next settlement, HL CHARGES you hourly, next interval nets negative: hold
+         through the settlement to collect it, then exit right after (before HL's next hourly charge).
+      C  both charge you: no reason to wait.
+
+    Returns {"case", "phase", "key", "text"} for an alert now, or None. phase: "headsup" | "window" | "now"."""
+    s = aster_settlement(row, direction, now_ms)
+    if s is None:
+        return None
+    net = s["bp"] + s["interval"] * s["hl_h"]            # the next Aster interval's funding, at today's rates
+    mins, at, nxt = s["mins"], s["at"], (row.get("next_aster_ms") if isinstance(row, dict) else row.next_aster_ms)
+    since = s["interval"] * 60 - mins                    # minutes since the last Aster settlement
+    head = (f"Aster {s['bp']:+.1f}bp at {at} ({s['interval']:g}h worth), HL {s['hl_h']:+.1f}bp/h → the next "
+            f"{s['interval']:g}h nets {net:+.1f}bp at today's rates")
+    if s["bp"] < 0 and s["hl_h"] > 0 and net < 0:
+        if mins <= 60:
+            return {"case": "A", "phase": "window", "key": f"A-win-{nxt}",
+                    "text": f"⏰ EXIT WINDOW OPEN until {at} ({mins:.0f}m): HL has paid its last hour before Aster "
+                            f"settles. {head}. Exiting before {at} dodges the {s['bp']:.1f}bp charge."}
+        if mins <= 60 + config.FUNDING_TIMING_HEADSUP_MINUTES:
+            open_at = time.strftime("%H:%M UTC", time.gmtime((nxt - 3_600_000) / 1000))
+            return {"case": "A", "phase": "headsup", "key": f"A-hu-{nxt}",
+                    "text": f"⏳ funding has turned against you: {head}. Keep collecting HL's hourly funding; the "
+                            f"exit window opens at {open_at} (after HL's last payment before Aster's {at} "
+                            f"settlement) — get out between {open_at} and {at}."}
+        return None
+    if s["bp"] > 0 and s["hl_h"] < 0 and net < 0:
+        if since <= config.FUNDING_TIMING_AFTER_MINUTES:
+            return {"case": "B", "phase": "now", "key": f"B-now-{nxt}",
+                    "text": f"⏰ EXIT NOW: Aster's settlement just paid you; HL charges you {s['hl_h']:.1f}bp every "
+                            f"hour from here. {head}. Exiting before the next hour avoids HL's charges."}
+        if mins <= config.FUNDING_TIMING_HEADSUP_MINUTES:
+            return {"case": "B", "phase": "headsup", "key": f"B-hu-{nxt}",
+                    "text": f"⏳ funding has turned against you: {head}. Hold through Aster's {at} settlement to "
+                            f"collect +{s['bp']:.1f}bp, then exit right after it."}
+        return None
+    if s["bp"] <= 0 and s["hl_h"] <= 0 and (s["bp"] < 0 or s["hl_h"] < 0):
+        return {"case": "C", "phase": "now", "key": f"C-{nxt}",
+                "text": f"⏰ EXIT: both venues' funding is against you ({head}) — no reason to wait."}
+    return None
+
+
 def settlement_flag(s: dict | None) -> str:
     """Short /screen marker for a settlement within ASTER_FUNDING_SOON_MINUTES."""
     if not s or not s["soon"]:

@@ -133,6 +133,10 @@ FUNDING_HOLD_HOURS = float(os.environ.get("FUNDING_HOLD_HOURS", "168"))
 # entering just before a settlement that CHARGES you front-loads hours of carry; one that PAYS you is
 # collected for minutes of holding.
 ASTER_FUNDING_SOON_MINUTES = _f("ASTER_FUNDING_SOON_MINUTES", 60)
+# Funding-flip exit timing for held positions (trader guard, funding_arb.exit_timing): a heads-up this long
+# before the exit window, and the "exit now" alert up to this long after an Aster settlement that paid you.
+FUNDING_TIMING_HEADSUP_MINUTES = _f("FUNDING_TIMING_HEADSUP_MINUTES", 60)
+FUNDING_TIMING_AFTER_MINUTES = _f("FUNDING_TIMING_AFTER_MINUTES", 20)
 SCREEN_EDGE_HOLD_SECONDS = _f("SCREEN_EDGE_HOLD_SECONDS", 120)
 # Score alerts (/alert score N): a pair's /screen score at/above N for SCORE_ALERT_SUSTAIN_SECONDS alerts
 # once; it re-arms after SCORE_ALERT_REARM_MINUTES below. /scores replays the recorded scores.

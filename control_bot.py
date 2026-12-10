@@ -280,7 +280,18 @@ class ControlBot:
         if r is None:
             return f"{args[0]} isn't listed on both venues (or has no live book on one of them)"
         bstats = _basis_stats().get(r["key"])
-        return fa.format_pair(r, age, await self._books(r), bstats)
+        out = fa.format_pair(r, age, await self._books(r), bstats)
+        # A held position: its own funding timing (the board above is for today's gap direction).
+        for p in store.active(self._tconn()):
+            if p["key"] != r["key"]:
+                continue
+            lines = [f"\nyour #{p['id']} ({tc._dir(p['direction'])}): "
+                     + (fa.settlement_line(fa.aster_settlement(r, p["direction"]), always=True) or "-")]
+            t = fa.exit_timing(r, p["direction"])
+            if t:
+                lines.append(t["text"])
+            out += "\n".join(lines)
+        return out
 
     async def _books(self, r: dict) -> dict | None:
         """Live top-of-book depth on both venues; a venue that fails shows as 'no book'."""
