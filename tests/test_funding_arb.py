@@ -427,7 +427,7 @@ async def test_enter_reply_warns_about_a_near_aster_charge(tmp_path, monkeypatch
     out = await tc.cmd_enter(conn, ["XYZ", "300", "force"], lambda rows, q: d, [d])
     assert "entering XYZ short Aster / long HL" in out and "⚠️ ASTER FUNDING CHARGES YOU -4.0bp" in out
     out = await tc.cmd_enter(conn, ["XYZ", "300", "at=after"], lambda rows, q: d, [d])
-    assert "entry of $300 a leg (short Aster / long HL) scheduled for" in out
+    assert "entry of $300 a leg (short Aster / long HL, floor +0bp (default)) scheduled for" in out
     s = store.kv_get(conn, "sched-enter-XYZ")
     assert s["cmd"] == "enter" and s["at"] == r.next_aster_ms + 120_000 and s["args"]["direction"] == 1
     assert "⏰ scheduled entry XYZ $300 a leg" in tc.cmd_orders(conn, [d], {})
