@@ -761,3 +761,24 @@ async def test_entry_carries_a_sub_step_partial_fill_and_cleans_dust(env, monkey
     lg = store.legs(conn, pid)
     assert lg["aster"].qty == pytest.approx(-lg["hl"].qty)                  # legs match: no dust left on HL
     assert any(f["phase"] == "unwind" for f in conn.execute("SELECT phase FROM fills WHERE position_id=?", (pid,)))
+
+
+async def test_executor_reports_the_live_order_while_resting(env):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)
+    h.fill_per_query = 0.0
+    seen = []
+    real = h.query
+
+    async def query(sym, oid):
+        if len(seen) < 3:
+            seen.append(dict(ex.live.get(pid) or {}))
+        else:
+            ex.request_cancel(pid)
+        return await real(sym, oid)
+    h.query = query
+    ex.spawn(pid, ex.run_entry(pid))
+    await ex.tasks[pid]
+    live = [s for s in seen if s.get("resting")]
+    assert live and live[-1]["venue"] == "hl" and live[-1]["px"] == pytest.approx(100.02) and live[-1]["qty"] > 0
+    assert pid not in ex.live                            # cleared when the run ends

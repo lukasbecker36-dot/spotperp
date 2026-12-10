@@ -367,3 +367,21 @@ async def test_exit_lock_sets_the_target_from_the_entry_edge(tmp_path, monkeypat
     assert tc.scheduled_exit(conn, pid)["target"] == pytest.approx(round(10 + fee_a - 44.0, 1)) and "lock +10bp" in out
     store.update(conn, pid, entry_edge_bps=None)
     assert "no recorded entry edge" in await tc.cmd_exit(conn, [str(pid), "passive", "lock=10"], find_row, [ROW])
+
+
+def test_orders_shows_the_traders_live_order_report(tmp_path, monkeypatch):
+    conn = store.connect(tmp_path / "t.db")
+    pid = store.create(conn, key="ACE", aster_symbol="ACEUSDT", hl_coin="ACE", kind="coin", direction=1,
+                       maker="hl", state=store.ENTERING, target_notional=300.0, min_edge_bps=4.0)
+    hb = tmp_path / "hb.json"
+    now = store.now_ms()
+    hb.write_text(json.dumps({"ts_ms": now, "tasks": [pid], "live": {str(pid): {
+        "phase": "entry", "venue": "hl", "side": "BUY", "resting": True, "px": 0.5123, "qty": 195.0,
+        "since_ms": now - 12_000, "edge": 7.8, "need": 6.0, "why": "resting", "ts_ms": now}}}))
+    monkeypatch.setattr(config, "TRADER_HEARTBEAT_FILE", hb)
+    out = tc.cmd_orders(conn, [], {})
+    assert "▶ LIVE entry order on HL: BUY 195 @ 0.5123, resting 12s · edge +7.8 (keeps it while ≥ +6.0)" in out
+    hb.write_text(json.dumps({"ts_ms": now, "tasks": [pid], "live": {str(pid): {
+        "phase": "entry", "venue": "hl", "side": "BUY", "resting": False, "px": None, "qty": None,
+        "since_ms": None, "edge": 3.1, "need": 6.0, "why": "edge +3.1 under +6.0", "ts_ms": now}}}))
+    assert "▷ no entry order resting: edge +3.1 under +6.0" in tc.cmd_orders(conn, [], {})

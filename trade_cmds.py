@@ -424,7 +424,7 @@ def entry_view(p, row: dict | None, bstats: dict | None) -> list[str]:
     out = [f"  entry floor {_b(floor)}bp (each hedged clip must clear it; resting on {p['maker'].upper()})"]
     if q:
         rest_at = floor + config.ENTRY_KEEP_BUFFER_BPS
-        gap = ((f" — resting (rests from {_b(rest_at)}: floor {_b(floor)} + {config.ENTRY_KEEP_BUFFER_BPS:g} buffer)"
+        gap = ((f" — at/over {_b(rest_at)} (floor {_b(floor)} + {config.ENTRY_KEEP_BUFFER_BPS:g} buffer): would rest"
                 if mk_now >= rest_at else
                 f" — {rest_at - mk_now:.1f}bp short of {_b(rest_at)} (floor {_b(floor)} + "
                 f"{config.ENTRY_KEEP_BUFFER_BPS:g} buffer): not resting, waiting")
@@ -439,7 +439,18 @@ def entry_view(p, row: dict | None, bstats: dict | None) -> list[str]:
     return out
 
 
-def exit_view(p, row: dict | None, bstats: dict | None) -> list[str]:
+def live_line(lv: dict) -> str:
+    """The trader's own report of a working run: the order actually resting on the venue, or why none is."""
+    ago = max(0.0, (store.now_ms() - lv["ts_ms"]) / 1000)
+    if lv["resting"]:
+        rested = (store.now_ms() - lv["since_ms"]) / 1000 if lv.get("since_ms") else 0
+        need = f" ≥ {lv['need']:+.1f}" if lv.get("need") is not None else ""
+        return (f"▶ LIVE {lv['phase']} order on {lv['venue'].upper()}: {lv['side']} {lv['qty']:g} @ {lv['px']:g}, "
+                f"resting {rested:.0f}s · edge {_b(lv['edge'])} (keeps it while{need}) · trader {ago:.0f}s ago")
+    return (f"▷ no {lv['phase']} order resting: {lv['why']} · edge {_b(lv['edge'])} · trader {ago:.0f}s ago")
+
+
+def exit_view(p, row: dict | None, bstats: dict | None, sched: dict | None = None) -> list[str]:
     """Where a position's exit stands, as EDGE (+ = in your favour, same as /exit passive's target): the
     target, the exit edge now on every route — the one this position's passive exit rests on first, which
     is what the target is checked against — and the 24h p10/p50/p90, so you can see how far off the
@@ -456,9 +467,14 @@ def exit_view(p, row: dict | None, bstats: dict | None) -> list[str]:
     pcs = {"T/T": basis.edge_pcts(((bstats or {}).get(lg["exit_tt"]) or {}).get("24h"), "exit_tt", d),
            "HLmk": mk_pc, "Astmk": basis.aster_maker_pcts(bstats, d, "exit")}
     # The route this position's passive exit rests on (its maker venue): the target is checked against it.
-    k = "Astmk" if p["maker"] == "aster" else "HLmk"
+    maker = (sched or {}).get("maker") or p["maker"] if not p["exit_mode"] else p["maker"]
+    k = "Astmk" if maker == "aster" else "HLmk"
     other = "HLmk" if k == "Astmk" else "Astmk"
-    if p["exit_mode"] == "passive":
+    if not p["exit_mode"] and sched and sched.get("mode") == "passive":
+        tgt = sched.get("target")
+        target_line = (f"scheduled exit target {_b(tgt)}bp on {k} (not working yet: no order until it starts)"
+                       if tgt is not None else "scheduled passive exit at any edge (not working yet)")
+    elif p["exit_mode"] == "passive":
         tgt = p["exit_target_bps"]
         target_line = (f"exit target {_b(tgt)}bp on {k} (passive exit resting on {p['maker'].upper()})"
                        if tgt is not None else f"passive exit working at any edge, resting on {p['maker'].upper()}")
@@ -476,7 +492,7 @@ def exit_view(p, row: dict | None, bstats: dict | None) -> list[str]:
             rest_at = tgt + config.ENTRY_KEEP_BUFFER_BPS       # the exit rests only from target + buffer
             short = rest_at - now[k]
             gap = (f" — {k} {short:.1f}bp short of {_b(rest_at)} (target + {config.ENTRY_KEEP_BUFFER_BPS:g} "
-                   f"buffer): waiting" if short > 0 else f" — {k} at/over target + buffer: resting")
+                   f"buffer): waiting" if short > 0 else f" — {k} at/over target + buffer: would rest")
             if short > 0 and now.get(other) is not None and now[other] >= rest_at:
                 gap += (f"; {other} is {now[other]:+.1f}, over target — /exit {p['id']} cancel, then "
                         f"/exit {p['id']} passive {_b(tgt)} maker={'hl' if other == 'HLmk' else 'aster'}")
@@ -497,8 +513,9 @@ def cmd_orders(conn, rows: list[dict] | None = None, bstats_all: dict | None = N
     try:
         hb = json.loads(config.TRADER_HEARTBEAT_FILE.read_text())
         busy, age = set(hb.get("tasks") or []), time.time() - hb["ts_ms"] / 1000
+        live = hb.get("live") or {}
     except (FileNotFoundError, ValueError, KeyError):
-        busy, age = set(), None
+        busy, age, live = set(), None, {}
     head = (f"trader: {'OK' if age is not None and age < 30 else 'NOT RUNNING?'}"
             + (f" (heartbeat {age:.0f}s ago)" if age is not None else ""))
     # Only what has an order working: entries (pending/entering) and exits. Positions just sitting OPEN
@@ -530,8 +547,13 @@ def cmd_orders(conn, rows: list[dict] | None = None, bstats_all: dict | None = N
                        + (f" target {tg:+g}bp" if tg is not None else "")
                        + (f" on {sched['maker'].upper()}" if sched.get("maker") else "")
                        + f" at {_when(sched['at'])}")
+        lv = live.get(str(p["id"]))
+        if lv:
+            out.append("  " + live_line(lv))
+        elif p["id"] in busy:
+            out.append("  trader: working (no order report yet)")
         if p["state"] == store.EXITING or p["exit_mode"] or sched:
-            out += exit_view(p, snap_rows.get(p["key"]), (bstats_all or {}).get(p["key"]))
+            out += exit_view(p, snap_rows.get(p["key"]), (bstats_all or {}).get(p["key"]), sched)
         elif p["state"] in (store.PENDING, store.ENTERING):
             out += entry_view(p, snap_rows.get(p["key"]), (bstats_all or {}).get(p["key"]))
     if idle:
@@ -539,6 +561,8 @@ def cmd_orders(conn, rows: list[dict] | None = None, bstats_all: dict | None = N
         out.append(f"open, nothing working: {names} (/pos)")
     if not working:
         return "\n".join(out)
+    out.append("▶ LIVE / ▷ = the trader's own report of the order on the venue; 'would rest' lines are from the "
+               "engine's last scan (up to a minute old).")
     out.append("edges in bp, + = in your favour (the units /exit passive's target uses). T/T = taker both ways; "
                "HLmk = rest on HL at its best bid/ask, take Aster; Astmk = rest on Aster, take HL's best bid/ask. "
                "Entry + exit edge = the basis P&L.")

@@ -143,7 +143,8 @@ class Trader:
 
     def _heartbeat(self) -> None:
         tmp = config.TRADER_HEARTBEAT_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"ts_ms": store.now_ms(), "tasks": [k for k in self.ex.tasks if self.ex.busy(k)]}))
+        tmp.write_text(json.dumps({"ts_ms": store.now_ms(), "tasks": [k for k in self.ex.tasks if self.ex.busy(k)],
+                                   "live": {str(k): v for k, v in self.ex.live.items() if self.ex.busy(k)}}))
         tmp.replace(config.TRADER_HEARTBEAT_FILE)
 
     async def run_command(self, cmd: str, a: dict) -> str:

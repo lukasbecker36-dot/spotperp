@@ -57,8 +57,18 @@ class Executor:
         self.tasks: dict[int, asyncio.Task] = {}
         self.cancel_req: set[int] = set()
         self.hold_until: dict[int, float] = {}          # fast-market hold confirmed with /yes (monotonic)
+        self.live: dict[int, dict] = {}                 # what each working run is doing NOW (heartbeat → /orders)
         self._mids: dict[int, list[tuple[float, float]]] = {}
         self._prompted: dict[int, float] = {}
+
+    def _set_live(self, pid: int, phase: str, venue: str, side: str, order, px: float, qty: float, placed_ms: int,
+                  edge: float | None, need: float | None, why: str) -> None:
+        """The run's state as of this pass, for /orders: the order actually resting on the venue (or why
+        none is), so 'resting' there is the trader's word, not a guess from the engine's prices."""
+        self.live[pid] = {"phase": phase, "venue": venue, "side": side, "resting": order is not None,
+                          "px": px if order is not None else None, "qty": qty if order is not None else None,
+                          "since_ms": placed_ms if order is not None else None,
+                          "edge": edge, "need": need, "why": why, "ts_ms": store.now_ms()}
 
     # ── fast market (advisory) ──
     def hold(self, pid: int) -> None:
@@ -115,6 +125,7 @@ class Executor:
 
     def _done(self, pid: int, t: asyncio.Task) -> None:
         self.cancel_req.discard(pid)
+        self.live.pop(pid, None)
         if not t.cancelled() and t.exception():
             log.error("position %s task crashed", pid, exc_info=t.exception())
             store.journal(self.conn, f"position {pid}: task crashed: {t.exception()!r}", "ERROR")
@@ -195,6 +206,7 @@ class Executor:
         target_qty = remaining
         order: OrderState | None = None
         order_px = order_qty = seen = 0.0
+        placed_ms = 0
         last_reprice = 0.0
         unhedged = 0.0
         maker_px = 0.0                         # price of the maker fills awaiting a hedge
@@ -315,6 +327,7 @@ class Executor:
                         try:
                             order = await mt.maker(m_sym, m_side, size, px)
                             order_px, order_qty, seen = px, size, 0.0
+                            placed_ms = store.now_ms()
                             order_quote = edge_now
                             last_reprice = time.monotonic()
                             if order.filled:
@@ -341,6 +354,13 @@ class Executor:
                                      and time.monotonic() - last_reprice >= config.REPRICE_MIN_SECONDS):
                             absorb(await mt.cancel(m_sym, order.order_id))
                             order = None
+                need = floor + config.ENTRY_KEEP_BUFFER_BPS
+                self._set_live(pid, "entry", m, m_side, order, order_px, order_qty - seen, placed_ms, edge_now, need,
+                               "resting" if order is not None else
+                               "held (fast market, /yes)" if held else
+                               f"edge {edge_now:+.1f} under {need:+.1f}" if edge_now < need else
+                               "size under the venue minimum / no depth to hedge into" if not size_ok else
+                               "placing")
                 await hedge()
                 await asyncio.sleep(config.ENTRY_RESTING_POLL_SECONDS if order is not None else config.POLL_SECONDS)
         except asyncio.CancelledError:
@@ -580,6 +600,7 @@ class Executor:
         mt = self.v.t(m)
         order: OrderState | None = None
         order_px = order_qty = seen = 0.0
+        placed_ms = 0
         last_reprice = 0.0
         unhedged, fails = 0.0, 0
         maker_px = 0.0
@@ -679,6 +700,7 @@ class Executor:
                     try:
                         order = await mt.maker(m_sym, m_side, size, px, reduce_only=True)
                         order_px, order_qty, seen = px, size, 0.0
+                        placed_ms = store.now_ms()
                         order_quote = am.edge_bps(a_px, h_px, d, "exit")
                         last_reprice = time.monotonic()
                         if order.filled:
@@ -704,6 +726,11 @@ class Executor:
                                  and time.monotonic() - last_reprice >= config.REPRICE_MIN_SECONDS):
                         absorb(await mt.cancel(m_sym, order.order_id))
                         order = None
+            ex_edge = am.edge_bps(a_px, h_px, d, "exit")
+            self._set_live(pid, "exit", m, m_side, order, order_px, order_qty - seen, placed_ms, ex_edge, keep_at,
+                           "resting" if order is not None else
+                           "paused (bad clip / fast-market hold)" if paused else
+                           f"edge {ex_edge:+.1f} under {keep_at:+.1f}" if not edge_ok else "placing")
             await hedge()
             await asyncio.sleep(config.ENTRY_RESTING_POLL_SECONDS if order is not None else config.POLL_SECONDS)
         self._record_exit_run(p, xr, target, bad_clips, why)
