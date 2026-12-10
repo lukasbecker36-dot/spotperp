@@ -84,6 +84,10 @@ REPRICE_MIN_SECONDS = _f("REPRICE_MIN_SECONDS", 2.0)
 # resting below the floor is what gets picked off (INIT #8, 23:37: HL bid hit after Aster's bid dropped).
 ENTRY_KEEP_BUFFER_BPS = _f("ENTRY_KEEP_BUFFER_BPS", 2.0)
 # (Applies to passive exits with a target too: target + buffer.)
+# A passive-exit clip that lands more than EXIT_BAD_CLIP_BPS under its target pauses the exit for
+# EXIT_PAUSE_SECONDS (any resting order pulled): the market is running through it — don't chase.
+EXIT_BAD_CLIP_BPS = _f("EXIT_BAD_CLIP_BPS", 5)
+EXIT_PAUSE_SECONDS = _f("EXIT_PAUSE_SECONDS", 60)
 # Loop interval while an entry (or passive exit) order rests: spot fills and edge collapses fast. HL order state comes from
 # the websocket (REST cross-check at most every 20s); Aster queries are weight 1.
 ENTRY_RESTING_POLL_SECONDS = _f("ENTRY_RESTING_POLL_SECONDS", 0.25)

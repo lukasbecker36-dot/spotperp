@@ -567,3 +567,28 @@ async def test_exit_buffer_stops_placing_at_the_target(env, monkeypatch):
     n0 = len(h.orders)
     await ex.run_exit_passive(pid, -3.0, None)        # edge -2 < -3 + 2: never placed
     assert len(h.orders) == n0
+
+
+async def test_exit_pauses_after_a_clip_lands_well_under_the_target(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)                                     # long Aster / short HL: exit sells Aster, buys HL
+    await ex.run_entry(pid)
+    monkeypatch.setattr(config, "EXIT_PAUSE_SECONDS", 1000.0)
+    monkeypatch.setattr(config, "EXIT_PASSIVE_MAX_HOURS", 0.0001)     # ~0.36s
+    n0 = len(h.orders)
+    real_query, real_taker = h.query, a.taker
+
+    async def query(sym, oid):                           # the HL bid fills as Aster's bid drops 20bp...
+        books.set("aster", "XYZUSDT", 99.78, 99.80)
+        return await real_query(sym, oid)
+
+    async def taker(sym, side, qty, cap, reduce_only=False):
+        st = await real_taker(sym, side, qty, cap, reduce_only)
+        books.set("aster", "XYZUSDT", 99.98, 100.0)     # ...then recovers: the edge is fine again
+        return st
+    h.query, a.taker = query, taker
+    await ex.run_exit_passive(pid, -3.0, None)
+    clips = [m for m in note.msgs if "exit clip" in m]
+    assert len(clips) == 1 and "pausing 1000s" in clips[0]
+    assert len(h.orders) == n0 + 1                       # paused: no second order although the edge recovered
+    assert store.get(conn, pid)["state"] == store.OPEN   # half closed, the rest still open

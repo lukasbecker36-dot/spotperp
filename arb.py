@@ -528,6 +528,7 @@ class Executor:
         last_reprice = 0.0
         unhedged, fails = 0.0, 0
         maker_px = 0.0
+        paused_until = 0.0                                  # after a clip lands well under the target
         why = ""
 
         def absorb(st: OrderState) -> None:
@@ -543,7 +544,7 @@ class Executor:
             self._fill(p, m, "exit", m_side, delta, px, True, st.order_id)
 
         async def hedge(force: bool = False) -> None:
-            nonlocal unhedged, fails
+            nonlocal unhedged, fails, paused_until
             if unhedged < step:
                 return
             tb = await self.v.book(p, t)
@@ -557,8 +558,16 @@ class Executor:
             if got > 0:
                 a_px, h_px = (maker_px, got_px) if m == "aster" else (got_px, maker_px)
                 tgt = f" (target {target:+.1f})" if target is not None else ""
+                pause = ""
+                clip_edge = am.edge_bps(a_px, h_px, d, "exit")
+                # A clip well under the target means the market is running through the exit (INIT #8
+                # 11:25-11:28: 8 clips, -28 to +11bp, as INIT fell 2%): stop chasing for a while.
+                if target is not None and clip_edge < target - config.EXIT_BAD_CLIP_BPS:
+                    paused_until = time.monotonic() + config.EXIT_PAUSE_SECONDS
+                    pause = (f" · ⏸ {target - clip_edge:.1f}bp under the target: pausing "
+                             f"{config.EXIT_PAUSE_SECONDS:g}s before resting again")
                 await self._exit_clip_say(p, got, a_px, h_px, f"{m} maker{tgt}",
-                                          f" · {remaining + max(unhedged, 0.0):g} to go")
+                                          f" · {remaining + max(unhedged, 0.0):g} to go{pause}")
             if unhedged >= step:
                 fails += 1
                 if fails in (3, 10):
@@ -589,11 +598,12 @@ class Executor:
             # 08:13: HL bid hit as Aster's bid fell 11bp; it closed at -11.1 against a 0 target).
             keep_at = None if target is None else target + config.ENTRY_KEEP_BUFFER_BPS
             edge_ok = keep_at is None or am.edge_bps(a_px, h_px, d, "exit") >= keep_at
+            paused = time.monotonic() < paused_until
             size = am.floor_qty(min(remaining, config.ENTRY_MAX_CLIP_USD / px), step)
             if size * px < min_usd:                         # last bit under the venue minimum: take it
                 size = am.floor_qty(remaining, step)
             if order is None:
-                if edge_ok and size >= step:
+                if edge_ok and size >= step and not paused:
                     try:
                         order = await mt.maker(m_sym, m_side, size, px, reduce_only=True)
                         order_px, order_qty, seen = px, size, 0.0
@@ -616,7 +626,7 @@ class Executor:
                     # The order AS IT RESTS against the other venue's touch now: under target + buffer →
                     # pull it at once (no REPRICE_MIN_SECONDS wait).
                     oa, oh = (order_px, ref) if m == "aster" else (ref, order_px)
-                    stale = keep_at is not None and am.edge_bps(oa, oh, d, "exit") < keep_at
+                    stale = (keep_at is not None and am.edge_bps(oa, oh, d, "exit") < keep_at) or paused
                     if stale or ((px != order_px or not edge_ok)
                                  and time.monotonic() - last_reprice >= config.REPRICE_MIN_SECONDS):
                         absorb(await mt.cancel(m_sym, order.order_id))
