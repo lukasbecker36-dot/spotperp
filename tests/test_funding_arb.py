@@ -472,3 +472,28 @@ def test_exit_timing_after_funding_flips(monkeypatch):
     assert t["phase"] == "now" and "EXIT NOW" in t["text"]
     d.update(aster_now_h=-0.0008 / 4)                              # both against
     assert fa.exit_timing(d, 1, now)["case"] == "C"
+
+
+def test_dislocation_flag_when_aster_lags_a_sharp_hl_move(monkeypatch):
+    monkeypatch.setattr(config, "SCREEN_EDGE_HOLD_SECONDS", 120)
+    monkeypatch.setattr(config, "DISLOCATION_OVER_P90_BPS", 15)
+    monkeypatch.setattr(config, "DISLOCATION_MOVE_BPS", 150)
+    monkeypatch.setattr(config, "DISLOCATION_MOVE_MINUTES", 30)
+    hold = fa.EdgeHold()
+    st = {"ab_hm": {"24h": [-10.0, 0.0, 10.0], "n": {"24h": 100}}}    # short-Aster entry (HL mid) p90 +10
+    rows = []
+    for i, hl in enumerate([100.0] * 5 + [98.0, 97.0, 96.6, 96.6, 96.6]):  # HL falls 3.4% over ~10 min
+        r = _row()
+        aster_bid = 96.6 * 1.004 if i >= 7 else hl                  # Aster lags: 40bp over HL once it settles
+        r.aster_bid, r.aster_ask, r.hl_bid, r.hl_ask, r.hl_mid = aster_bid, aster_bid + 0.02, hl - 0.01, hl + 0.01, hl
+        hold.update([r], i * 60_000)
+        rows.append(r)
+    d = rows[-1].to_dict()
+    x = fa.dislocation(d, st)
+    assert x and x["direction"] == 1 and x["entry"] == pytest.approx(40.0, abs=1) and x["over"] > 25
+    assert x["move_bps"] == pytest.approx(-340, abs=2)
+    board = fa.format_board([d], 15, 5, 0.25, show_all=True, bstats_all={"XYZ": st})
+    assert "DISLOC" in board and "DISLOCATIONS" in board and "Aster is lagging" in board and "lock=10" in board
+    assert "DISLOCATION — XYZ" in fa.format_pair(d, 5, None, st)
+    quiet = _row().to_dict()                                          # no move history: never flagged
+    assert fa.dislocation(quiet, st) is None

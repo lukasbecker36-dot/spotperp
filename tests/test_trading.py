@@ -350,3 +350,20 @@ async def test_trader_starts_a_due_scheduled_exit(tmp_path):
     assert started == [pid] and store.get(conn, pid)["maker"] == "aster"
     assert "scheduled passive exit target +10bp resting on ASTER started" in alerts[0]
     assert tc.scheduled_exit(conn, pid) is None                  # one-shot
+
+
+async def test_exit_lock_sets_the_target_from_the_entry_edge(tmp_path, monkeypatch):
+    conn = store.connect(tmp_path / "t.db")
+    monkeypatch.setattr(tc, "_queue_and_wait", _fake_queue)
+    pid = store.create(conn, key="AERO", aster_symbol="AEROUSDT", hl_coin="AERO", kind="coin", direction=1,
+                       maker="hl", state=store.OPEN, target_notional=300.0, entry_edge_bps=44.0)
+    out = await tc.cmd_exit(conn, [str(pid), "passive", "lock=10"], find_row, [ROW])
+    fee = (config.HL_MAKER_FEE + config.ASTER_TAKER_FEE) * 1e4
+    a = json.loads(out.split(": ", 1)[1].split(" (lock")[0])
+    assert a["target"] == pytest.approx(round(10 + fee - 44.0, 1))
+    assert f"exit edge ≥ {round(10 + fee - 44.0, 1):+.1f}" in out
+    out = await tc.cmd_exit(conn, [str(pid), "passive", "lock=10", "maker=aster", "at=+1h"], find_row, [ROW])
+    fee_a = (config.ASTER_MAKER_FEE + config.HL_TAKER_FEE) * 1e4
+    assert tc.scheduled_exit(conn, pid)["target"] == pytest.approx(round(10 + fee_a - 44.0, 1)) and "lock +10bp" in out
+    store.update(conn, pid, entry_edge_bps=None)
+    assert "no recorded entry edge" in await tc.cmd_exit(conn, [str(pid), "passive", "lock=10"], find_row, [ROW])

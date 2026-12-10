@@ -21,6 +21,7 @@ TRADE_HELP = """— trading (live, the two arb sub-accounts) —
 /enter SYMBOL NOTIONAL [min_edge] [maker=hl|aster] [lev=N] [mins=N] [long|short] — maker entry: rest on the maker venue, hedge every fill with an IOC on the other. min_edge = basis edge floor in bp (+ = in your favour; default {floor:g}). maker defaults to hl (ENTRY_DEFAULT_MAKER), adds too; maker=aster to rest on Aster. Direction defaults to the funding gap's (long/short = the Aster side). New entries are ISOLATED margin on both legs at lev=N (default {lev}x). On a pair already held (OPEN) it ADDS NOTIONAL to that position, same direction, keeping its margin and leverage.
 /exit ID|SYMBOL now [qty] — taker close both legs (qty: coins or $500; omit = all)
 /exit ID|SYMBOL passive [target_bp] [qty] [maker=hl|aster] — maker close on the maker venue, hedged per fill; rests only while the exit edge ≥ target + 2bp
+  lock=N instead of a target: exit edge ≥ N + exit fees − the entry edge, i.e. lock N bp of basis (UMA +44 entry, lock=10 → −29)
   add at=window (the hour before Aster's next settlement), at=15:00 (UTC) or at=+90m to SCHEDULE an exit (now or passive): the trader starts it then and alerts you
 /cancel ID|SYMBOL — stop a working entry or exit
 /adopt SYMBOL [maker=hl|aster] — manage a pair already open on the sub-accounts
@@ -222,8 +223,8 @@ def _when(ms: int) -> str:
 
 
 async def cmd_exit(conn, args: list[str], find_row, rows) -> str:
-    usage = ("usage: /exit ID|SYMBOL now [qty] | passive [target_bp] [qty] [maker=hl|aster] [at=window|HH:MM|+90m]"
-             " | cancel")
+    usage = ("usage: /exit ID|SYMBOL now [qty] | passive [target_bp | lock=N] [qty] [maker=hl|aster] "
+             "[at=window|HH:MM|+90m] | cancel")
     args, kv = _kv_args(args)
     maker = kv.get("maker", "").lower() or None
     if maker not in (None, "hl", "aster"):
@@ -248,6 +249,18 @@ async def cmd_exit(conn, args: list[str], find_row, rows) -> str:
             target = float(rest[0]) if rest and _isnum(rest[0]) and not rest[0].startswith("$") else None
             qty = _qty(rest[1] if target is not None and len(rest) > 1 else
                        (rest[0] if rest and target is None else None), row)
+            lock_note = ""
+            if "lock" in kv:
+                # Target from the entry: lock N bp of basis after the exit fees of the route it rests on.
+                if not _isnum(kv["lock"]):
+                    return usage
+                if p["entry_edge_bps"] is None:
+                    return f"#{p['id']} has no recorded entry edge (/recompute {p['id']}) — give a target instead"
+                mk = maker or p["maker"]
+                fee = (am.fee_rate(mk, True, p["kind"]) + am.fee_rate(am.other(mk), False, p["kind"])) * 1e4
+                target = round(float(kv["lock"]) + fee - p["entry_edge_bps"], 1)
+                lock_note = (f" (lock {float(kv['lock']):+g}bp: {float(kv['lock']):+g} + {fee:.1f} exit fees − "
+                             f"{p['entry_edge_bps']:+.1f} entry = exit edge ≥ {target:+.1f})")
             a = {"mode": "passive", "target": target, "qty": qty, "maker": maker}
         else:
             return usage
@@ -260,9 +273,11 @@ async def cmd_exit(conn, args: list[str], find_row, rows) -> str:
                         + (f" resting on {maker.upper()}" if maker else ""))
                 warn = ("" if a["mode"] == "now" or a["target"] is not None else
                         " — no target: it will rest at ANY edge; give one to keep the protections")
-                return (f"#{p['id']} {p['key']}: {what} scheduled for {_when(at)}. The trader starts it then and "
+                return (f"#{p['id']} {p['key']}: {what}{lock_note if a['mode'] == 'passive' else ''} scheduled for "
+                        f"{_when(at)}. The trader starts it then and "
                         f"alerts you; /orders shows it, /exit {p['id']} cancel drops it.{warn}")
-        return f"#{p['id']} {p['key']}: " + await _queue_and_wait(conn, "exit", pid=p["id"], **a)
+        return (f"#{p['id']} {p['key']}: " + await _queue_and_wait(conn, "exit", pid=p["id"], **a)
+                + (lock_note if a["mode"] == "passive" else ""))
     except ValueError as e:
         return f"{usage} ({e})"
 

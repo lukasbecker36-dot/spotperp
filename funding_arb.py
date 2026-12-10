@@ -427,6 +427,7 @@ class EdgeHold:
     def __init__(self, hold_s: float | None = None):
         self.hold_s = config.SCREEN_EDGE_HOLD_SECONDS if hold_s is None else hold_s
         self.hist: dict[str, list[tuple[int, dict]]] = {}
+        self.mids: dict[str, list[tuple[int, float]]] = {}   # HL mid per scan, for the dislocation move
 
     def update(self, rows: list, now_ms: int) -> None:
         keep_ms = (self.hold_s + 90) * 1000             # slack: the scan just before the window's start
@@ -447,10 +448,43 @@ class EdgeHold:
             win = before[-1:] + inside
             held = {k: min(x[1][k] for x in win) for k in e}
             held["secs"] = (now_ms - win[0][0]) / 1000
+            if r.hl_mid:                                  # HL's move over DISLOCATION_MOVE_MINUTES (signed bp)
+                mw = config.DISLOCATION_MOVE_MINUTES * 60_000
+                mh = self.mids.setdefault(r.key, [])
+                mh.append((now_ms, r.hl_mid))
+                mh[:] = [x for x in mh if now_ms - x[0] <= mw + 90_000]
+                base = next((x for x in mh if now_ms - x[0] <= mw), mh[0])
+                held["move_bps"] = (r.hl_mid / base[1] - 1) * 1e4
+                held["move_secs"] = (now_ms - base[0]) / 1000
             r.held = held
         for k in list(self.hist):
             if k not in seen:
                 del self.hist[k]
+                self.mids.pop(k, None)
+
+
+def dislocation(r: dict, bstats: dict | None) -> dict | None:
+    """A lag setup: the HELD HL-maker entry edge in a direction is DISLOCATION_OVER_P90_BPS over its 24h p90
+    while HL has moved DISLOCATION_MOVE_BPS the way that leaves Aster behind (down -> short Aster, which
+    stays rich; up -> long Aster, which stays cheap). None if not (or no history / not held yet)."""
+    held = r.get("held") or {}
+    move = held.get("move_bps")
+    if move is None or held.get("secs", 0) < config.SCREEN_EDGE_HOLD_SECONDS or abs(move) < config.DISLOCATION_MOVE_BPS:
+        return None
+    d = 1 if move < 0 else -1                            # Aster lags the move: short it in a fall, long in a rise
+    entry = held.get(f"enter{d}")
+    pc = basis.maker_pcts(bstats, d, "enter")[0]
+    if entry is None or not pc or entry < pc[2] + config.DISLOCATION_OVER_P90_BPS:
+        return None
+    return {"direction": d, "entry": entry, "p50": pc[1], "p90": pc[2], "over": entry - pc[2], "move_bps": move,
+            "minutes": held.get("move_secs", 0) / 60}
+
+
+def dislocation_line(r: dict, x: dict) -> str:
+    return (f"{r['key']}: {short_dir(x['direction'])} entry {x['entry']:+.0f}bp held vs 24h p90 {x['p90']:+.0f} "
+            f"({x['over']:+.0f} over, median {x['p50']:+.0f}) as HL moved {x['move_bps'] / 100:+.1f}% in "
+            f"{x['minutes']:.0f}m — Aster is lagging. A basis trade of hours, not a carry: enter on HL maker, "
+            f"then /exit ID passive lock=10 once the move stops")
 
 
 def screen_score(r: dict, bstats: dict | None, hold_h: float | None = None) -> dict | None:
@@ -507,7 +541,9 @@ def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_al
     scored = scored[:n]
     hidden = [f"hidden, HL open interest at cap: {', '.join(capped)}"] if capped else []
     if not scored:
-        return "\n".join([f"no pair with a consistent funding gap right now ({age_s:.0f}s old)"] + hidden)
+        disl0 = [dislocation_line(r, x) for r in rows if (x := dislocation(r, (bstats_all or {}).get(r["key"])))]
+        return "\n".join([f"no pair with a consistent funding gap right now ({age_s:.0f}s old)"] + hidden
+                         + (["", "DISLOCATIONS (Aster lagging an HL move):"] + disl0 if disl0 else []))
     hold = config.SCREEN_SCORE_HOLD_HOURS
     lines = [f"funding-arb screen ({age_s:.0f}s old) — score = bp from entering now and holding {hold:g}h",
              f"{'pair':<10}{'dir':<11}{'score':>6}{'entry':>6}{'24h ent':>10}{'exitP90':>8}{'carry':>6}"
@@ -519,6 +555,8 @@ def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_al
         ex = (f"{_b(sc['exit_p90'])}{'' if sc['priced'] == 'touch' else '*'}" if sc["history"]
               else f"{_b(sc['exit_now'])}?")
         flag = "ALERT" if r["alertable"] else ("no gap" if not r["direction"] else r["why_not"][:16])
+        if dislocation(r, (bstats_all or {}).get(r["key"])):
+            flag = f"DISLOC · {flag}"
         sf = settlement_flag(aster_settlement(r, sc["direction"]))
         if sf:
             flag = f"{sf} · {flag}"
@@ -541,6 +579,10 @@ def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_al
         f"(net over {config.FUNDING_HOLD_HOURS / 24:.0f}d at {min_apr:.0%}/yr).",
         "/pair SYM for detail · /screen all for every pair",
     ]
+    disl = [(r, x) for r in rows if (x := dislocation(r, (bstats_all or {}).get(r["key"])))]
+    if disl:
+        lines += ["", "DISLOCATIONS (entry far over its 24h p90 while HL moves; Aster lagging):"]
+        lines += [dislocation_line(r, x) for r, x in sorted(disl, key=lambda t: -t[1]["over"])]
     if soon:
         lines += ["", f"Aster settles within {config.ASTER_FUNDING_SOON_MINUTES:g}m (⚠ charges / 💰 pays your direction, "
                   "a whole interval at once):"] + soon
@@ -654,6 +696,9 @@ def format_pair(r: dict, age_s: float, books: dict | None = None, bstats: dict |
     warn = settlement_line(aster_settlement(r, d))
     if warn:
         lines.append(warn)                              # near: at the top, where it can't be missed
+    x = dislocation(r, bstats)
+    if x:
+        lines.append("DISLOCATION — " + dislocation_line(r, x))
     if not r["direction"]:
         lines.append(f"(basis shown for today's gap: {direction_label(d)})")
     if books is not None:

@@ -148,6 +148,13 @@ ASTER_FUNDING_SOON_MINUTES = _f("ASTER_FUNDING_SOON_MINUTES", 60)
 # before the exit window, and the "exit now" alert up to this long after an Aster settlement that paid you.
 FUNDING_TIMING_HEADSUP_MINUTES = _f("FUNDING_TIMING_HEADSUP_MINUTES", 60)
 FUNDING_TIMING_AFTER_MINUTES = _f("FUNDING_TIMING_AFTER_MINUTES", 20)
+# /screen dislocation flag: a pair whose HELD entry edge (either direction) is DISLOCATION_OVER_P90_BPS over
+# its 24h p90 while HL has moved DISLOCATION_MOVE_BPS within DISLOCATION_MOVE_MINUTES in the direction that
+# makes Aster the laggard (falling -> short Aster rich; rising -> long Aster cheap). UMA #12: +44bp in a 15%
+# fall. A basis trade of hours: exit once the move stops (/exit ID passive lock=N).
+DISLOCATION_OVER_P90_BPS = _f("DISLOCATION_OVER_P90_BPS", 15)
+DISLOCATION_MOVE_BPS = _f("DISLOCATION_MOVE_BPS", 150)
+DISLOCATION_MOVE_MINUTES = _f("DISLOCATION_MOVE_MINUTES", 30)
 SCREEN_EDGE_HOLD_SECONDS = _f("SCREEN_EDGE_HOLD_SECONDS", 120)
 # Score alerts (/alert score N): a pair's /screen score at/above N for SCORE_ALERT_SUSTAIN_SECONDS alerts
 # once; it re-arms after SCORE_ALERT_REARM_MINUTES below. /scores replays the recorded scores.
