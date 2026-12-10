@@ -293,10 +293,11 @@ def exit_view(p, row: dict | None, bstats: dict | None) -> list[str]:
     if now:
         gap = ""
         if tgt is not None and now.get(k) is not None:
-            short = tgt - now[k]
-            gap = (f" — {k} {short:.1f}bp short of target (waiting)" if short > 0
-                   else f" — {k} at/over target: placing")
-            if short > 0 and now.get(other) is not None and now[other] >= tgt:
+            rest_at = tgt + config.ENTRY_KEEP_BUFFER_BPS       # the exit rests only from target + buffer
+            short = rest_at - now[k]
+            gap = (f" — {k} {short:.1f}bp short of {_b(rest_at)} (target + {config.ENTRY_KEEP_BUFFER_BPS:g} "
+                   f"buffer): waiting" if short > 0 else f" — {k} at/over target + buffer: resting")
+            if short > 0 and now.get(other) is not None and now[other] >= rest_at:
                 gap += (f"; {other} is {now[other]:+.1f}, over target — /exit {p['id']} cancel, then "
                         f"/exit {p['id']} passive {_b(tgt)} maker={'hl' if other == 'HLmk' else 'aster'}")
         out.append("  exit edge now: " + " · ".join(f"{n} {_b(v)}" + ("bp" if v is not None else "")

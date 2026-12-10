@@ -138,14 +138,14 @@ def test_orders_shows_exit_target_edge_now_and_its_24h_range(tmp_path):
     st = {"aa_hm": {"24h": [-4.0, 1.0, 6.0]}, "aa_hb": {"24h": [-2.0, 3.0, 8.0]}}
     out = tc.cmd_orders(conn, [row], {"AERO": st})
     assert "exit target -2.0bp on HLmk (passive exit resting on HL)" in out
-    assert "HLmk -5.0bp · Astmk - — HLmk 3.0bp short of target (waiting)" in out
+    assert "HLmk -5.0bp · Astmk - — HLmk 5.0bp short of +0.0 (target + 2 buffer): waiting" in out
     assert "exit edge 24h p10/50/90: T/T -8.0/-3.0/+2.0 · HLmk -6.0/-1.0/+4.0 · Astmk -" in out
     # Resting on Aster while HL is already over the target (XAI #9): say so, and how to switch.
-    store.update(conn, pid, maker="aster", exit_target_bps=-2.5)
+    store.update(conn, pid, maker="aster", exit_target_bps=-4.5)
     row_t = dict(row, hl_tbid=0.3099, hl_task=0.3101)
     out = tc.cmd_orders(conn, [row_t], {"AERO": st})
-    assert "exit target -2.5bp on Astmk (passive exit resting on ASTER)" in out and "Astmk 0.7bp short" in out
-    assert f"HLmk is -1.8, over target — /exit {pid} cancel, then /exit {pid} passive -2.5 maker=hl" in out
+    assert "exit target -4.5bp on Astmk (passive exit resting on ASTER)" in out and "Astmk 0.7bp short" in out
+    assert f"HLmk is -1.8, over target — /exit {pid} cancel, then /exit {pid} passive -4.5 maker=hl" in out
     store.update(conn, pid, maker="hl", exit_target_bps=-2.0)
     # No exit working: say what watches it instead.
     # Nothing working: not listed in /orders beyond its id.
