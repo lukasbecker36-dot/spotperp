@@ -95,6 +95,11 @@ GUARD_INTERVAL_SECONDS = _f("GUARD_INTERVAL_SECONDS", 30)
 LIQ_WARN_PCT = _f("LIQ_WARN_PCT", 20)                      # alert when mark is within this % of liquidation
 LIQ_DANGER_PCT = _f("LIQ_DANGER_PCT", 10)
 STOP_BEFORE_LIQ_PCT = _f("STOP_BEFORE_LIQ_PCT", 5)         # protective stop this % short of the liq price
+# The guard re-arms a leg's stop when its size changes or the trigger it should have moves more than this
+# (margin top-up, add/reduce), and every STOP_VERIFY_SECONDS checks the stop order still exists on the venue
+# (cancelled by hand, expired, rejected) and re-places it if not.
+STOP_REARM_TOLERANCE_PCT = _f("STOP_REARM_TOLERANCE_PCT", 0.25)
+STOP_VERIFY_SECONDS = _f("STOP_VERIFY_SECONDS", 300)
 EXIT_ALERT_MIN_HISTORY_H = _f("EXIT_ALERT_MIN_HISTORY_H", 12)
 # the exit-opportunity alert also needs the basis gain from closing (entry + exit edge - exit fees)
 # to be worth at least this many days of the funding the position currently earns

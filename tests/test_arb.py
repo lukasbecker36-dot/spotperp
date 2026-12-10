@@ -592,3 +592,70 @@ async def test_exit_pauses_after_a_clip_lands_well_under_the_target(env, monkeyp
     assert len(clips) == 1 and "pausing 1000s" in clips[0]
     assert len(h.orders) == n0 + 1                       # paused: no second order although the edge recovered
     assert store.get(conn, pid)["state"] == store.OPEN   # half closed, the rest still open
+
+
+async def test_stop_guard_rearms_on_size_liq_move_and_missing_order(tmp_path, monkeypatch):
+    import trader as trmod
+    from trading import OrderState
+    monkeypatch.setattr(config, "STOP_BEFORE_LIQ_PCT", 5)
+    monkeypatch.setattr(config, "STOP_REARM_TOLERANCE_PCT", 0.25)
+    monkeypatch.setattr(config, "STOP_VERIFY_SECONDS", 0)
+    conn = store.connect(tmp_path / "t.db")
+    pid = store.create(conn, key="XYZ", aster_symbol="XYZUSDT", hl_coin="XYZ", kind="coin", direction=1,
+                       maker="hl", state=store.OPEN, target_notional=300.0)
+    p = store.get(conn, pid)
+    placed, cancelled, status = [], [], {}
+
+    class V:
+        def __init__(self, venue):
+            self.venue = venue
+
+        async def stop(self, *a):
+            oid = f"{self.venue}{len(placed)}"
+            placed.append((self.venue, a))
+            status[oid] = "open"
+            return OrderState(oid, "open", 0, 0)
+
+        async def cancel(self, sym, oid):
+            cancelled.append(oid)
+            status[oid] = "cancelled"
+
+        async def query(self, sym, oid):
+            return OrderState(oid, status.get(oid, "unknown"), 0, 0)
+    va, vh = V("aster"), V("hl")
+
+    class Vs:
+        aster, hl = va, vh
+
+        def t(self, v):
+            return va if v == "aster" else vh
+    alerts = []
+
+    class N:
+        async def alert(self, m):
+            alerts.append(m)
+    t = trmod.Trader.__new__(trmod.Trader)
+    t.conn, t.v, t.n, t.flags = conn, Vs(), N(), {}
+    # short Aster 1000 @ mark 1.0, liq 1.5 -> stop 1.425; long HL 1000, liq 0.5 -> stop 0.525
+    ap = {"XYZUSDT": {"positionAmt": "-1000", "markPrice": "1.0", "liquidationPrice": "1.5"}}
+    hp = {"XYZ": {"szi": "1000", "positionValue": "1000", "liquidationPx": "0.5"}}
+    await t._ensure_stops(p, ap, hp)
+    st = store.kv_get(conn, f"stops-{pid}")
+    assert st["aster"]["trigger"] == pytest.approx(1.425) and st["hl"]["trigger"] == pytest.approx(0.525)
+    assert len(placed) == 2 and not alerts                       # first arming: no alert
+    await t._ensure_stops(p, ap, hp)
+    assert len(placed) == 2                                      # unchanged and still on the venue
+    hp["XYZ"]["liquidationPx"] = "0.45"                          # isolated margin topped up: liq further away
+    await t._ensure_stops(p, ap, hp)
+    assert len(placed) == 3 and store.kv_get(conn, f"stops-{pid}")["hl"]["trigger"] == pytest.approx(0.4725)
+    assert "hl stop re-armed at 0.4725" in alerts[-1] and "liq moved" in alerts[-1]
+    ap["XYZUSDT"]["positionAmt"] = "-1500"                       # an add
+    hp["XYZ"].update(szi="1500", positionValue="1500")
+    await t._ensure_stops(p, ap, hp)
+    assert len(placed) == 5 and "size 1000 → 1500" in alerts[-1]
+    status[store.kv_get(conn, f"stops-{pid}")["aster"]["oid"]] = "cancelled"   # cancelled by hand on Aster
+    await t._ensure_stops(p, ap, hp)
+    assert len(placed) == 6 and "gone from the venue" in alerts[-1]
+    import trade_cmds as tc
+    out = tc.stops_overview(conn)
+    assert "XYZ aster: stop 1.425 for 1500 · liq 1.5" in out and "XYZ hl: stop 0.4725 for 1500" in out

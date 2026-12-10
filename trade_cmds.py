@@ -22,7 +22,7 @@ TRADE_HELP = """— trading (live, the two arb sub-accounts) —
 /exit ID|SYMBOL passive [target_bp] [qty] — maker close on the maker venue, hedged per fill; rests only while the exit edge ≥ target
 /cancel ID|SYMBOL — stop a working entry or exit
 /adopt SYMBOL [maker=hl|aster] — manage a pair already open on the sub-accounts
-/stops ID|SYMBOL on|off — protective stops {stop:g}% short of liquidation on both legs (on by default)
+/stops — every position's stops (trigger, size, liq, last verified) · /stops ID|SYMBOL on|off — protective stops {stop:g}% short of liquidation on both legs (on by default), kept right by the trader: re-armed on adds/reduces and margin top-ups, re-placed if gone from the venue
 /auto ID|SYMBOL [off] — one-shot passive exit when the exit-opportunity alert fires
 /orders — managed positions and working entries/exits · /trades [n] — closed arbs · /fills [ID|SYMBOL] — one position's fills · /entrystats [days] — quoted vs achieved entry edge by maker venue
 /pnl — realised P&L (today, 7d, all time) · /recompute ID|SYMBOL — re-derive the entry edge from the fills · /remove ID|SYMBOL YES — stop tracking a position closed by hand
@@ -173,7 +173,37 @@ async def cmd_exit(conn, args: list[str], find_row, rows) -> str:
     return usage
 
 
+def stops_overview(conn) -> str:
+    """/stops with no args: each OPEN position's protective stops as the guard last armed/verified them."""
+    out = [f"protective stops ({config.STOP_BEFORE_LIQ_PCT:g}% short of liquidation; the trader re-arms on a size "
+           f"change or a liq move > {config.STOP_REARM_TOLERANCE_PCT:g}% and checks they exist every "
+           f"{config.STOP_VERIFY_SECONDS / 60:g} min)"]
+    now = time.time()
+    for p in store.active(conn):
+        if not p["stops"]:
+            out.append(f"#{p['id']} {p['key']}: stops OFF (/stops {p['id']} on)")
+            continue
+        st = store.kv_get(conn, f"stops-{p['id']}", {}) or {}
+        if not st:
+            out.append(f"#{p['id']} {p['key']}: no stop armed yet (armed within "
+                       f"{config.GUARD_INTERVAL_SECONDS:g}s of OPEN, when the venue reports a liq price)")
+            continue
+        for venue in ("aster", "hl"):
+            r = st.get(venue)
+            if not r:
+                out.append(f"#{p['id']} {p['key']} {venue}: none (no liquidation price reported)")
+                continue
+            ver = f", verified {(now - r['verified']) / 60:.0f}m ago" if r.get("verified") else ""
+            liq = f" · liq {r['liq']:g}" if r.get("liq") else ""
+            out.append(f"#{p['id']} {p['key']} {venue}: stop {r['trigger']:g} for {r['qty']:g}{liq}{ver}")
+    if len(out) == 1:
+        out.append("no active positions")
+    return "\n".join(out)
+
+
 async def cmd_simple(conn, cmd: str, args: list[str]) -> str:
+    if not args and cmd == "stops":
+        return stops_overview(conn)
     if not args:
         return f"usage: /{cmd} ID|SYMBOL" + (" on|off" if cmd == "stops" else " [off]" if cmd == "auto" else "")
     p = store.find(conn, args[0])

@@ -69,7 +69,7 @@ BOT_COMMANDS = [
     {"command": "entrystats", "description": "Entries: quoted vs achieved edge by maker venue"},
     {"command": "trades", "description": "Closed arbs and P&L"},
     {"command": "adopt", "description": "Manage a pair already open: SYMBOL"},
-    {"command": "stops", "description": "Protective stops: ID|SYMBOL on|off"},
+    {"command": "stops", "description": "Protective stops: list | ID|SYMBOL on|off"},
     {"command": "auto", "description": "Auto passive exit on the exit alert: ID|SYMBOL [off]"},
     {"command": "flatten", "description": "Close everything now (YES)"},
     {"command": "balance", "description": "Arb sub-account balances on both venues"},

@@ -376,9 +376,28 @@ class Trader:
                 pass
         store.kv_set(self.conn, f"stops-{p['id']}", {})
 
+    async def _stop_alive(self, p, venue: str, oid: str) -> bool | None:
+        """Is the stop order still resting on the venue? None if it can't be told (read failed / status the
+        venue doesn't spell out, e.g. an HL trigger mid-flight): then leave it be."""
+        try:
+            st = await self.v.t(venue).query(Venues.sym(p, venue), oid)
+        except TradeError:
+            return None
+        if st.status == "open":
+            return True
+        if st.status in ("cancelled", "rejected", "filled"):
+            return False
+        raw = st.raw if isinstance(st.raw, dict) else {}
+        return False if raw.get("status") == "unknownOid" else None
+
     async def _ensure_stops(self, p, ap: dict, hp: dict) -> None:
+        """Each leg's reduce-only stop STOP_BEFORE_LIQ_PCT short of its liquidation price, kept right as the
+        position changes: re-armed when the size changes (add / reduce) or the liq price moves the trigger
+        more than STOP_REARM_TOLERANCE_PCT (margin top-up, funding, isolated margin drift), and re-placed
+        when the order has gone from the venue (checked every STOP_VERIFY_SECONDS)."""
         st = store.kv_get(self.conn, f"stops-{p['id']}", {}) or {}
         changed = False
+        now = time.time()
         for venue, row, liq_key in (("aster", ap.get(p["aster_symbol"]), "liquidationPrice"),
                                     ("hl", hp.get(p["hl_coin"]), "liquidationPx")):
             if not row:
@@ -386,11 +405,26 @@ class Trader:
             qty = float(row.get("positionAmt") if venue == "aster" else row.get("szi") or 0)
             mark = (float(row.get("markPrice") or 0) if venue == "aster"
                     else float(row.get("positionValue") or 0) / abs(qty or 1))
-            trig = am.stop_trigger(float(row.get(liq_key) or 0), mark, config.STOP_BEFORE_LIQ_PCT)
+            liq = float(row.get(liq_key) or 0)
+            trig = am.stop_trigger(liq, mark, config.STOP_BEFORE_LIQ_PCT)
             cur = st.get(venue)
             if trig is None:
                 continue                                  # no liquidation price (well margined): nothing to arm
-            if cur and abs(cur["qty"] - abs(qty)) < 1e-9 and abs(cur["trigger"] / trig - 1) < 0.01:
+            why = None
+            if not cur:
+                why = "armed"
+            elif abs(cur["qty"] - abs(qty)) >= 1e-9:
+                why = f"size {cur['qty']:g} → {abs(qty):g}"
+            elif abs(cur["trigger"] / trig - 1) * 100 > config.STOP_REARM_TOLERANCE_PCT:
+                why = f"liq moved: trigger {cur['trigger']:g} → {trig:g}"
+            elif now - cur.get("verified", 0) >= config.STOP_VERIFY_SECONDS:
+                alive = await self._stop_alive(p, venue, cur["oid"])
+                if alive is False:
+                    why = "the stop order was gone from the venue"
+                elif alive:
+                    cur["verified"] = now
+                    changed = True
+            if why is None:
                 continue
             side = "SELL" if qty > 0 else "BUY"
             try:
@@ -398,8 +432,12 @@ class Trader:
                     await self.v.t(venue).cancel(Venues.sym(p, venue), cur["oid"])
                 o = (await self.v.aster.stop(p["aster_symbol"], side, trig) if venue == "aster"
                      else await self.v.hl.stop(p["hl_coin"], side, abs(qty), trig))
-                st[venue] = {"oid": o.order_id, "trigger": trig, "qty": abs(qty)}
+                st[venue] = {"oid": o.order_id, "trigger": trig, "qty": abs(qty), "liq": liq, "verified": now}
                 changed = True
+                store.journal(self.conn, f"#{p['id']} {venue} stop {trig:g} (liq {liq:g}): {why}")
+                if cur:                                   # first arming is routine; a re-arm is worth a line
+                    await self.n.alert(f"🛡 arb #{p['id']} {p['key']}: {venue} stop re-armed at {trig:g}, "
+                                       f"{config.STOP_BEFORE_LIQ_PCT:g}% short of liq {liq:g} ({why})")
             except (TradeError, AmbiguousOrder) as e:
                 if self._once(f"stopfail-{p['id']}-{venue}", 3600):
                     await self.n.alert(f"⚠️ arb #{p['id']} {p['key']}: couldn't place the {venue} protective stop ({e})")
