@@ -61,6 +61,22 @@ class Executor:
         self._mids: dict[int, list[tuple[float, float]]] = {}
         self._prompted: dict[int, float] = {}
 
+    async def _salvage(self, p, m: str, m_sym: str, order, absorb, hedge) -> None:
+        """After an unexpected error in a run: cancel its resting maker order and hedge what filled (best
+        effort, each step on its own — one failing must not skip the other)."""
+        if order is not None:
+            try:
+                absorb(await self.v.t(m).cancel(m_sym, order.order_id))
+            except Exception:
+                log.exception("salvage cancel #%s", p["id"])
+        for _ in range(3):
+            try:
+                await hedge(force=True)
+                break
+            except Exception:
+                log.exception("salvage hedge #%s", p["id"])
+                await asyncio.sleep(2)
+
     def _set_live(self, pid: int, phase: str, venue: str, side: str, order, px: float, qty: float, placed_ms: int,
                   edge: float | None, need: float | None, why: str) -> None:
         """The run's state as of this pass, for /orders: the order actually resting on the venue (or why
@@ -202,6 +218,7 @@ class Executor:
             await self.say(f"arb #{pid} {p['key']}: no {m} book, entry cancelled")
             return
         remaining = am.floor_qty((add_notional if adding else p["target_notional"]) / ((mb.bid + mb.ask) / 2), step)
+        ref_bid = mb.bid
         deadline = time.monotonic() + (p["timeout_min"] or config.ENTRY_TIMEOUT_MINUTES) * 60
         target_qty = remaining
         order: OrderState | None = None
@@ -300,7 +317,8 @@ class Executor:
                 # Done once what's left can't make an order the venue accepts: a remainder between half the
                 # minimum and the minimum (likelier now that unwound coins are given back) would otherwise
                 # wait out the timeout with nothing to place.
-                done = remaining < step or remaining * (mb.bid or 1) < min_usd
+                # (the last good bid: a book that went missing for a pass is None here — #15 crashed on it)
+                done = remaining < step or remaining * (ref_bid or 1) < min_usd
                 if pid in self.cancel_req or time.monotonic() > deadline or done or aborted:
                     if order is not None:
                         absorb(await mt.cancel(m_sym, order.order_id))
@@ -313,6 +331,7 @@ class Executor:
                 if not mb or not tb or not mb.bid or not tb.bid:
                     await asyncio.sleep(config.POLL_SECONDS)
                     continue
+                ref_bid = mb.bid
                 px = mb.join(m_side)
                 ref = tb.touch(t_side)
                 a_px, h_px = (px, ref) if m == "aster" else (ref, px)
@@ -365,6 +384,12 @@ class Executor:
                 await asyncio.sleep(config.ENTRY_RESTING_POLL_SECONDS if order is not None else config.POLL_SECONDS)
         except asyncio.CancelledError:
             raise                                       # shutdown: recovery cancels resting orders on restart
+        except Exception as e:                          # a bug must not leave an order resting or a fill naked
+            log.exception("entry #%s failed", pid)
+            why = f"stopped by an error ({e!r})"
+            await self._salvage(p, m, m_sym, order, absorb, hedge)
+            await self.say(f"🚨 arb #{pid} {p['key']}: entry stopped by an error ({e!r}); resting order cancelled "
+                           f"and fills hedged. /recon to check.")
         if unhedged > 1e-9:                             # dust under the step: close it on the maker venue
             got, _ = await self._close_leg_px(p, m, unhedged, config.UNWIND_SLIP_BPS, phase="unwind")
             if got + 1e-9 < unhedged:
@@ -668,71 +693,80 @@ class Executor:
             else:
                 fails = 0
 
-        while True:
-            if pid in self.cancel_req or time.monotonic() > deadline or remaining < step or stop_why:
-                if order is not None:
-                    absorb(await mt.cancel(m_sym, order.order_id))
-                    order = None
-                while unhedged >= step:                    # an exit must never leave a leg naked
-                    await hedge(force=True)
-                    if unhedged >= step:
-                        await asyncio.sleep(2)
-                why = (stop_why or ("cancelled" if pid in self.cancel_req else "done" if remaining < step
-                                    else "timed out"))
-                break
-            mb, tb = await self.v.book(p, m), await self.v.book(p, t)
-            if not mb or not tb or not mb.bid or not tb.bid:
-                await asyncio.sleep(config.POLL_SECONDS)
-                continue
-            px = mb.join(m_side)
-            ref = tb.touch(t_side)
-            a_px, h_px = (px, ref) if m == "aster" else (ref, px)
-            # Same protection as entries: place/keep only while the edge clears target + buffer (XAI #9
-            # 08:13: HL bid hit as Aster's bid fell 11bp; it closed at -11.1 against a 0 target).
-            keep_at = None if target is None else target + config.ENTRY_KEEP_BUFFER_BPS
-            edge_ok = keep_at is None or am.edge_bps(a_px, h_px, d, "exit") >= keep_at
-            paused = time.monotonic() < paused_until or await self._fast_check(p, order is not None)
-            size = am.floor_qty(min(remaining, config.ENTRY_MAX_CLIP_USD / px), step)
-            if size * px < min_usd:                         # last bit under the venue minimum: take it
-                size = am.floor_qty(remaining, step)
-            if order is None:
-                if edge_ok and size >= step and not paused:
-                    try:
-                        order = await mt.maker(m_sym, m_side, size, px, reduce_only=True)
-                        order_px, order_qty, seen = px, size, 0.0
-                        placed_ms = store.now_ms()
-                        order_quote = am.edge_bps(a_px, h_px, d, "exit")
-                        last_reprice = time.monotonic()
-                        if order.filled:
-                            absorb(order)
-                            order = None if order.status != "open" else order
-                    except AmbiguousOrder as e:
-                        await self.say(f"🚨 arb #{pid} {p['key']}: exit maker order AMBIGUOUS ({e}); stopping. "
-                                       f"Check {m} open orders.")
-                        self.cancel_req.add(pid)
-                    except TradeError as e:
-                        log.info("exit maker rejected (will retry): %s", e)
-            else:
-                st = await mt.query(m_sym, order.order_id)
-                absorb(st)
-                if not st.is_open:
-                    order = None
-                else:
-                    # The order AS IT RESTS against the other venue's touch now: under target + buffer →
-                    # pull it at once (no REPRICE_MIN_SECONDS wait).
-                    oa, oh = (order_px, ref) if m == "aster" else (ref, order_px)
-                    stale = (keep_at is not None and am.edge_bps(oa, oh, d, "exit") < keep_at) or paused
-                    if stale or ((px != order_px or not edge_ok)
-                                 and time.monotonic() - last_reprice >= config.REPRICE_MIN_SECONDS):
+        try:
+            while True:
+                if pid in self.cancel_req or time.monotonic() > deadline or remaining < step or stop_why:
+                    if order is not None:
                         absorb(await mt.cancel(m_sym, order.order_id))
                         order = None
-            ex_edge = am.edge_bps(a_px, h_px, d, "exit")
-            self._set_live(pid, "exit", m, m_side, order, order_px, order_qty - seen, placed_ms, ex_edge, keep_at,
-                           "resting" if order is not None else
-                           "paused (bad clip / fast-market hold)" if paused else
-                           f"edge {ex_edge:+.1f} under {keep_at:+.1f}" if not edge_ok else "placing")
-            await hedge()
-            await asyncio.sleep(config.ENTRY_RESTING_POLL_SECONDS if order is not None else config.POLL_SECONDS)
+                    while unhedged >= step:                    # an exit must never leave a leg naked
+                        await hedge(force=True)
+                        if unhedged >= step:
+                            await asyncio.sleep(2)
+                    why = (stop_why or ("cancelled" if pid in self.cancel_req else "done" if remaining < step
+                                        else "timed out"))
+                    break
+                mb, tb = await self.v.book(p, m), await self.v.book(p, t)
+                if not mb or not tb or not mb.bid or not tb.bid:
+                    await asyncio.sleep(config.POLL_SECONDS)
+                    continue
+                px = mb.join(m_side)
+                ref = tb.touch(t_side)
+                a_px, h_px = (px, ref) if m == "aster" else (ref, px)
+                # Same protection as entries: place/keep only while the edge clears target + buffer (XAI #9
+                # 08:13: HL bid hit as Aster's bid fell 11bp; it closed at -11.1 against a 0 target).
+                keep_at = None if target is None else target + config.ENTRY_KEEP_BUFFER_BPS
+                edge_ok = keep_at is None or am.edge_bps(a_px, h_px, d, "exit") >= keep_at
+                paused = time.monotonic() < paused_until or await self._fast_check(p, order is not None)
+                size = am.floor_qty(min(remaining, config.ENTRY_MAX_CLIP_USD / px), step)
+                if size * px < min_usd:                         # last bit under the venue minimum: take it
+                    size = am.floor_qty(remaining, step)
+                if order is None:
+                    if edge_ok and size >= step and not paused:
+                        try:
+                            order = await mt.maker(m_sym, m_side, size, px, reduce_only=True)
+                            order_px, order_qty, seen = px, size, 0.0
+                            placed_ms = store.now_ms()
+                            order_quote = am.edge_bps(a_px, h_px, d, "exit")
+                            last_reprice = time.monotonic()
+                            if order.filled:
+                                absorb(order)
+                                order = None if order.status != "open" else order
+                        except AmbiguousOrder as e:
+                            await self.say(f"🚨 arb #{pid} {p['key']}: exit maker order AMBIGUOUS ({e}); stopping. "
+                                           f"Check {m} open orders.")
+                            self.cancel_req.add(pid)
+                        except TradeError as e:
+                            log.info("exit maker rejected (will retry): %s", e)
+                else:
+                    st = await mt.query(m_sym, order.order_id)
+                    absorb(st)
+                    if not st.is_open:
+                        order = None
+                    else:
+                        # The order AS IT RESTS against the other venue's touch now: under target + buffer →
+                        # pull it at once (no REPRICE_MIN_SECONDS wait).
+                        oa, oh = (order_px, ref) if m == "aster" else (ref, order_px)
+                        stale = (keep_at is not None and am.edge_bps(oa, oh, d, "exit") < keep_at) or paused
+                        if stale or ((px != order_px or not edge_ok)
+                                     and time.monotonic() - last_reprice >= config.REPRICE_MIN_SECONDS):
+                            absorb(await mt.cancel(m_sym, order.order_id))
+                            order = None
+                ex_edge = am.edge_bps(a_px, h_px, d, "exit")
+                self._set_live(pid, "exit", m, m_side, order, order_px, order_qty - seen, placed_ms, ex_edge, keep_at,
+                               "resting" if order is not None else
+                               "paused (bad clip / fast-market hold)" if paused else
+                               f"edge {ex_edge:+.1f} under {keep_at:+.1f}" if not edge_ok else "placing")
+                await hedge()
+                await asyncio.sleep(config.ENTRY_RESTING_POLL_SECONDS if order is not None else config.POLL_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                          # a bug must not leave an order resting or a leg naked
+            log.exception("exit #%s failed", pid)
+            why = f"stopped by an error ({e!r})"
+            await self._salvage(p, m, m_sym, order, absorb, hedge)
+            await self.say(f"🚨 arb #{pid} {p['key']}: exit stopped by an error ({e!r}); resting order cancelled "
+                           f"and fills hedged. /recon to check.")
         self._record_exit_run(p, xr, target, bad_clips, why)
         await self._finish_exit(pid, f"passive exit {why}")
 

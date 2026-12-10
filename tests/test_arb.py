@@ -782,3 +782,44 @@ async def test_executor_reports_the_live_order_while_resting(env):
     live = [s for s in seen if s.get("resting")]
     assert live and live[-1]["venue"] == "hl" and live[-1]["px"] == pytest.approx(100.02) and live[-1]["qty"] > 0
     assert pid not in ex.live                            # cleared when the run ends
+
+
+async def test_entry_survives_a_book_missing_for_a_pass(env):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)
+    real = books.fresh
+    calls = {"n": 0}
+
+    async def flaky(venue, sym):
+        calls["n"] += 1
+        if venue == "hl" and calls["n"] in (4, 5):       # the maker book drops out for a pass (#15)
+            return None
+        return await real(venue, sym)
+    books.fresh = flaky
+    await ex.run_entry(pid)
+    assert store.get(conn, pid)["state"] == store.OPEN and not any("crashed" in m for m in note.msgs)
+
+
+async def test_an_error_mid_run_cancels_the_order_and_hedges(env):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)
+    h.fill_per_query = 0.5 / 0.99                       # half a clip: 0.50 exactly (the fake rounds to 2dp)
+    real, n = h.query, {"q": 0}
+    cancelled = []
+    real_cancel = h.cancel
+
+    async def query(sym, oid):
+        n["q"] += 1
+        if n["q"] == 2:
+            raise RuntimeError("boom")
+        return await real(sym, oid)
+
+    async def cancel(sym, oid):
+        cancelled.append(oid)
+        return await real_cancel(sym, oid)
+    h.query, h.cancel = query, cancel
+    await ex.run_entry(pid)
+    lg = store.legs(conn, pid)
+    assert cancelled and lg["aster"].qty == pytest.approx(-lg["hl"].qty)       # nothing left naked
+    assert any("entry stopped by an error" in m for m in note.msgs)
+    assert "stopped by an error" in (store.get(conn, pid)["note"] or note.msgs[-1])
