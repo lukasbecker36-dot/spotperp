@@ -310,6 +310,47 @@ def _ago(ms: int, now_ms: int) -> str:
     return f"{h:.0f}h" if h >= 1 else f"{h * 60:.0f}m"
 
 
+def aster_settlement(r, direction: int, now_ms: int | None = None) -> dict | None:
+    """Aster's next funding settlement for a position in `direction`: minutes to it, the bp it pays (+) or
+    charges (-) you — the whole interval at once, at today's predicted rate — and how many hours of HL's
+    hourly funding (in your favour) that equals. None without a next time."""
+    g = r.get if isinstance(r, dict) else (lambda k, d=None: getattr(r, k, d))
+    nxt = g("next_aster_ms") or 0
+    if not nxt or not direction:
+        return None
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    interval = g("aster_interval_h") or 8.0
+    bp = g("aster_now_h") * interval * direction * 1e4        # short Aster (+1) is paid a positive rate
+    hl_h = -g("hl_now_h") * direction * 1e4                  # long HL (+1) is paid a negative rate, per hour
+    return {"mins": max(0.0, (nxt - now_ms) / 60_000), "at": time.strftime("%H:%M UTC", time.gmtime(nxt / 1000)),
+            "bp": bp, "interval": interval, "hl_h": hl_h,
+            "soon": (nxt - now_ms) / 60_000 <= config.ASTER_FUNDING_SOON_MINUTES}
+
+
+def settlement_line(s: dict | None, always: bool = False) -> str:
+    """One clear line about the next Aster settlement: a warning when it's near and charges you, a nudge
+    when it's near and pays you; with always=True also when it isn't near."""
+    if not s or (not s["soon"] and not always):
+        return ""
+    when = f"in {s['mins']:.0f}m ({s['at']})" if s["mins"] < 120 else f"at {s['at']} (in {s['mins'] / 60:.1f}h)"
+    hrs = (f" — {abs(s['bp']) / s['hl_h']:.1f}h of HL's hourly funding to earn back" if s["bp"] < 0 and s["hl_h"] > 0
+           else " — HL's hourly funding is against you too" if s["bp"] < 0 else "")
+    if s["bp"] < 0:
+        head = "⚠️ ASTER FUNDING CHARGES YOU" if s["soon"] else "next Aster settlement charges you"
+        tail = ": wait until just after it to enter" if s["soon"] else ""
+        return f"{head} {s['bp']:.1f}bp ({s['interval']:g}h worth, at today's rate) {when}{hrs}{tail}"
+    head = "💰 ASTER FUNDING PAYS YOU" if s["soon"] else "next Aster settlement pays you"
+    tail = ": entering before it collects it" if s["soon"] else ""
+    return f"{head} +{s['bp']:.1f}bp ({s['interval']:g}h worth, at today's rate) {when}{tail}"
+
+
+def settlement_flag(s: dict | None) -> str:
+    """Short /screen marker for a settlement within ASTER_FUNDING_SOON_MINUTES."""
+    if not s or not s["soon"]:
+        return ""
+    return f"{'⚠' if s['bp'] < 0 else '💰'}Ast{s['bp']:+.0f}bp {s['mins']:.0f}m"
+
+
 def format_alert(r: Row) -> str:
     nxt = time.strftime("%H:%M UTC", time.gmtime(r.next_aster_ms / 1000)) if r.next_aster_ms else "?"
     return (f"💸 funding arb: {r.key} ({r.aster_symbol}) — {direction_label(r.direction)}\n"
@@ -319,7 +360,8 @@ def format_alert(r: Row) -> str:
             f"{r.cost_bps / 100:.2f}% round-trip costs ({r.net_apr:+.0%}/yr)\n"
             f"Aster pays every {r.aster_interval_h:g}h, next {nxt} · prices: Aster {r.price_gap_bps:+.0f}bp vs HL · "
             f"spreads {r.aster_spread_bps:.0f}/{r.hl_spread_bps:.0f}bp\n"
-            f"24h volume: Aster ${r.aster_vol / 1e6:.1f}M · HL ${r.hl_vol / 1e6:.1f}M · /pair {r.key}")
+            f"24h volume: Aster ${r.aster_vol / 1e6:.1f}M · HL ${r.hl_vol / 1e6:.1f}M · /pair {r.key}"
+            + ("\n" + settlement_line(aster_settlement(r, r.direction)) if settlement_line(aster_settlement(r, r.direction)) else ""))
 
 
 def format_faded(r: Row, prev: dict, now_ms: int) -> str:
@@ -424,11 +466,16 @@ def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_al
              f"{'pair':<10}{'dir':<11}{'score':>6}{'entry':>6}{'24h ent':>10}{'exitP90':>8}{'carry':>6}"
              f"{'vol':>6}  flag",
              "-" * 70]
+    soon: list[str] = []
     for sc, r in scored:
         rng = (f"{_b(sc['entry_p10'])}/{_b(sc['entry_p90'])}" if sc["entry_p10"] is not None else "-")
         ex = (f"{_b(sc['exit_p90'])}{'' if sc['priced'] == 'touch' else '*'}" if sc["history"]
               else f"{_b(sc['exit_now'])}?")
         flag = "ALERT" if r["alertable"] else ("no gap" if not r["direction"] else r["why_not"][:16])
+        sf = settlement_flag(aster_settlement(r, sc["direction"]))
+        if sf:
+            flag = f"{sf} · {flag}"
+            soon.append(f"{r['key']}: " + settlement_line(aster_settlement(r, sc["direction"])))
         lines.append(f"{r['key'][:9]:<10}{short_dir(sc['direction']):<11}{sc['score']:>+6.0f}{_b(sc['entry_now']) + ('' if sc['held'] else '~'):>6}"
                      f"{rng:>10}{ex:>8}{apr(sc['carry_h']):>6}{_usd_short(min(r['aster_vol'], r['hl_vol'])):>6}  "
                      f"{flag}")
@@ -447,6 +494,9 @@ def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_al
         f"(net over {config.FUNDING_HOLD_HOURS / 24:.0f}d at {min_apr:.0%}/yr).",
         "/pair SYM for detail · /screen all for every pair",
     ]
+    if soon:
+        lines += ["", f"Aster settles within {config.ASTER_FUNDING_SOON_MINUTES:g}m (⚠ charges / 💰 pays your direction, "
+                  "a whole interval at once):"] + soon
     return "\n".join(lines + hidden)
 
 
@@ -554,6 +604,9 @@ def format_pair(r: dict, age_s: float, books: dict | None = None, bstats: dict |
     d = r["direction"] or (1 if r["gap_now_h"] >= 0 else -1)
     nxt = time.strftime("%H:%M UTC", time.gmtime(r["next_aster_ms"] / 1000)) if r["next_aster_ms"] else "?"
     lines = [f"{r['key']} (HL) / {r['aster_symbol']} (Aster) — {direction_label(r['direction'])} ({age_s:.0f}s old)"]
+    warn = settlement_line(aster_settlement(r, d))
+    if warn:
+        lines.append(warn)                              # near: at the top, where it can't be missed
     if not r["direction"]:
         lines.append(f"(basis shown for today's gap: {direction_label(d)})")
     if books is not None:
@@ -570,6 +623,7 @@ def format_pair(r: dict, age_s: float, books: dict | None = None, bstats: dict |
     lines.append(f"{'gap A-HL':<13}{apr(r['gap_now_h']):>6}{apr(r['gap_24h_h']):>6}"
                  f"{apr(r['gap_3d_h']):>6}{apr(r['gap_7d_h']):>6}")
     lines.append(f"Aster pays every {r['aster_interval_h']:g}h (next {nxt}), HL hourly")
+    lines.append(settlement_line(aster_settlement(r, d), always=True))
     lines.append("")
     fees = r["cost_bps"] - r["aster_spread_bps"] - r["hl_spread_bps"]
     lines.append(f"est. gap used {apr(r['est_gap_h'])} (smallest of now/24h/3d, only if all agree)")

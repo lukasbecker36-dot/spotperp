@@ -377,3 +377,48 @@ def test_screen_scores_the_entry_edge_held_for_two_minutes(monkeypatch):
     assert sc["held"] and sc["entry_now"] == pytest.approx(30.1, abs=0.1)
     d0 = {**vars(r0), "direction": 1, "gap_now_h": 0.0001, "est_gap_h": 0.0, "kind": "coin"}
     assert not fa.screen_score(d0, None)["held"]
+
+
+def test_aster_settlement_warning_when_it_charges_or_pays(monkeypatch):
+    monkeypatch.setattr(config, "ASTER_FUNDING_SOON_MINUTES", 60)
+    now = int(time.time() * 1000)
+    # Short Aster / long HL: Aster -0.04%/8h CHARGES the short; HL -0.05%/h pays the long 5bp an hour.
+    r = _row(aster_rate=-0.0004, hl_rate=-0.0005, aster_hist_rate=-0.0004, hl_hist_rate=-0.0005)
+    assert r.direction == 1
+    r.next_aster_ms = now + 23 * 60_000
+    s = fa.aster_settlement(r, 1, now)
+    assert s["soon"] and s["bp"] == pytest.approx(-4.0) and s["hl_h"] == pytest.approx(5.0)
+    line = fa.settlement_line(s)
+    assert line.startswith("⚠️ ASTER FUNDING CHARGES YOU -4.0bp (8h worth") and "in 23m" in line
+    assert "0.8h of HL's hourly funding to earn back" in line and "wait until just after it" in line
+    d = r.to_dict()
+    board = fa.format_board([d], 15, 5, 0.25)
+    assert "⚠Ast-4bp 23m" in board and "Aster settles within 60m" in board and "XYZ: ⚠️ ASTER FUNDING CHARGES" in board
+    pair = fa.format_pair(d, 5)
+    assert pair.splitlines()[1].startswith("⚠️ ASTER FUNDING CHARGES YOU")
+    assert "CHARGES YOU" in fa.format_alert(r)
+    # Paying side: Aster +0.16%/8h pays the short 16bp at settlement.
+    p = _row()
+    p.next_aster_ms = now + 10 * 60_000
+    lp = fa.settlement_line(fa.aster_settlement(p, 1, now))
+    assert lp.startswith("💰 ASTER FUNDING PAYS YOU +16.0bp") and "entering before it collects it" in lp
+    assert "💰Ast+16bp 10m" in fa.format_board([p.to_dict()], 15, 5, 0.25)
+    # Not near: nothing in alerts / screen, a plain line in /pair.
+    p.next_aster_ms = now + 3 * 3_600_000
+    assert fa.settlement_line(fa.aster_settlement(p, 1, now)) == ""
+    assert "next Aster settlement pays you +16.0bp" in fa.format_pair(p.to_dict(), 5)
+    assert "Aster settles within" not in fa.format_board([p.to_dict()], 15, 5, 0.25)
+
+
+async def test_enter_reply_warns_about_a_near_aster_charge(tmp_path, monkeypatch):
+    import trade_cmds as tc
+    import store
+
+    async def fake_queue(conn, cmd, wait_s=6.0, **a):
+        return "queued"
+    monkeypatch.setattr(tc, "_queue_and_wait", fake_queue)
+    r = _row(aster_rate=-0.0004, hl_rate=-0.0005, aster_hist_rate=-0.0004, hl_hist_rate=-0.0005)
+    r.next_aster_ms = int(time.time() * 1000) + 5 * 60_000
+    d = r.to_dict()
+    out = await tc.cmd_enter(store.connect(tmp_path / "t.db"), ["XYZ", "300"], lambda rows, q: d, [d])
+    assert "entering XYZ short Aster / long HL" in out and "⚠️ ASTER FUNDING CHARGES YOU -4.0bp" in out

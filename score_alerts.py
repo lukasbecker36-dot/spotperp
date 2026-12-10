@@ -128,4 +128,10 @@ def format_alert(r: dict, sc: dict, level: float) -> str:
             f"entry (HL maker, held {config.SCREEN_EDGE_HOLD_SECONDS / 60:g}m) {_b(sc['entry_now'])}bp · 24h "
             f"entry p10/p90 {_b(sc['entry_p10'])}/{_b(sc['entry_p90'])} · exit 24h p90 {_b(sc['exit_ref'])}bp · "
             f"carry {apr(sc['carry_h'])} · fees {sc['fees']:.0f}bp · vol ${vol / 1e3:,.0f}k\n"
-            f"/pair {r['key']} before entering")
+            f"/pair {r['key']} before entering"
+            + ("\n" + _settle(r, sc["direction"]) if _settle(r, sc["direction"]) else ""))
+
+
+def _settle(r: dict, d: int) -> str:
+    from funding_arb import aster_settlement, settlement_line      # noqa: PLC0415
+    return settlement_line(aster_settlement(r, d))

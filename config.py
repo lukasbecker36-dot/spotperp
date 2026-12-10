@@ -128,6 +128,11 @@ FUNDING_HOLD_HOURS = float(os.environ.get("FUNDING_HOLD_HOURS", "168"))
 # the hold. The basis is a one-off, funding a stream: they only compare over a stated horizon.
 # /screen scores the HL-maker entry edge HELD over this long (the worst of the scans in the window), not one
 # scan's flicker: a level has to last before it ranks a pair.
+# Warn in /screen, /pair, alerts and /enter when Aster's next funding settlement is this close: Aster
+# settles a whole 4h/8h interval at once (to whoever holds at that moment) while HL pays hourly, so
+# entering just before a settlement that CHARGES you front-loads hours of carry; one that PAYS you is
+# collected for minutes of holding.
+ASTER_FUNDING_SOON_MINUTES = _f("ASTER_FUNDING_SOON_MINUTES", 60)
 SCREEN_EDGE_HOLD_SECONDS = _f("SCREEN_EDGE_HOLD_SECONDS", 120)
 # Score alerts (/alert score N): a pair's /screen score at/above N for SCORE_ALERT_SUSTAIN_SECONDS alerts
 # once; it re-arms after SCORE_ALERT_REARM_MINUTES below. /scores replays the recorded scores.

@@ -14,6 +14,7 @@ import time
 import arbmath as am
 import basis
 import config
+import funding_arb as fa
 import store
 
 TRADE_HELP = """— trading (live, the two arb sub-accounts) —
@@ -120,14 +121,17 @@ async def cmd_enter(conn, args: list[str], find_row, rows) -> str:
                                     maker=add_maker, leverage=lev, minutes=mins)
         return (f"#{held['id']} {row['key']}: {res} — adding ${notional:,.0f} a leg to ~${cur:,.0f}, "
                 f"{_dir(held['direction'])}, maker on {add_maker.upper()}, edge floor {floor:+g}bp. "
-                f"Fills arrive as alerts; /cancel {held['id']} stops the add (what's held stays).")
+                f"Fills arrive as alerts; /cancel {held['id']} stops the add (what's held stays).") + (
+            "\n" + w if (w := fa.settlement_line(fa.aster_settlement(row, held["direction"]))) else "")
     if notional > config.MAX_POSITION_USD:
         return f"${notional:,.0f} is over the per-entry cap ${config.MAX_POSITION_USD:,.0f} (MAX_POSITION_USD)"
     a = dict(_pair_args(row), direction=direction, maker=maker, notional=notional, min_edge=min_edge,
              leverage=lev, minutes=mins)
     res = await _queue_and_wait(conn, "enter", **a)
-    return (f"{res}: entering {row['key']} {_dir(direction)}, ${notional:,.0f} a leg, maker on {maker.upper()}, "
+    reply = (f"{res}: entering {row['key']} {_dir(direction)}, ${notional:,.0f} a leg, maker on {maker.upper()}, "
             f"edge floor {floor:+g}bp. Fills and the result arrive as alerts; /cancel to stop.")
+    warn = fa.settlement_line(fa.aster_settlement(row, direction))
+    return reply + ("\n" + warn if warn else "")
 
 
 def _dir(direction: int) -> str:
