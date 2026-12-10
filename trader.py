@@ -306,12 +306,21 @@ class Trader:
             if not s or now < s["at"]:
                 continue
             store.kv_set(self.conn, k, None)
+            key = k.split("sched-enter-", 1)[1]
+            if s.get("window"):                          # still a settlement that pays this side?
+                row = _snapshot_row(key)
+                st = fa.aster_settlement(row, s["direction"]) if row else None
+                if not st or st["bp"] <= 0 or int(row["next_aster_ms"]) != s["settle_ms"]:
+                    why = ("no live funding data" if not st else
+                           f"Aster's settlement now {'charges' if st['bp'] < 0 else 'pays'} {st['bp']:+.1f}bp"
+                           if int(row["next_aster_ms"]) == s["settle_ms"] else "the settlement time moved")
+                    await self.n.alert(f"⏰ {key}: window entry NOT started — {why}. /pair {key}")
+                    continue
             try:
                 res = await self.run_command(s["cmd"], s["args"])
             except Exception as e:                       # keep the guard going whatever the command does
                 log.exception("scheduled %s failed", s["cmd"])
                 res = f"failed: {e!r}"
-            key = k.split("sched-enter-", 1)[1]
             await self.n.alert(f"⏰ {key}: scheduled {'add' if s['cmd'] == 'add' else 'entry'} of "
                                f"${s['args']['notional']:,.0f} a leg started ({res}). /orders to follow it.")
 

@@ -144,6 +144,10 @@ FUNDING_HOLD_HOURS = float(os.environ.get("FUNDING_HOLD_HOURS", "168"))
 # entering just before a settlement that CHARGES you front-loads hours of carry; one that PAYS you is
 # collected for minutes of holding.
 ASTER_FUNDING_SOON_MINUTES = _f("ASTER_FUNDING_SOON_MINUTES", 60)
+# /enter ... at=window: start this long before Aster's next settlement (after HL's last hourly payment before
+# it), to be in for a settlement that PAYS the position without paying HL's hours beforehand. The entry's
+# timeout is capped at the settlement: what isn't filled by then isn't worth having for this window.
+ENTRY_WINDOW_MINUTES = _f("ENTRY_WINDOW_MINUTES", 60)
 # Funding-flip exit timing for held positions (trader guard, funding_arb.exit_timing): a heads-up this long
 # before the exit window, and the "exit now" alert up to this long after an Aster settlement that paid you.
 FUNDING_TIMING_HEADSUP_MINUTES = _f("FUNDING_TIMING_HEADSUP_MINUTES", 60)

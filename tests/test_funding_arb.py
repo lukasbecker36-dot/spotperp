@@ -497,3 +497,73 @@ def test_dislocation_flag_when_aster_lags_a_sharp_hl_move(monkeypatch):
     assert "DISLOCATION — XYZ" in fa.format_pair(d, 5, None, st)
     quiet = _row().to_dict()                                          # no move history: never flagged
     assert fa.dislocation(quiet, st) is None
+
+
+async def test_window_entry_for_a_settlement_that_pays(tmp_path, monkeypatch):
+    import trade_cmds as tc
+    import store
+    monkeypatch.setattr(config, "ENTRY_WINDOW_MINUTES", 60)
+    monkeypatch.setattr(config, "ENTRY_TIMEOUT_MINUTES", 60)
+    queued = []
+
+    async def fake_queue(conn, cmd, wait_s=6.0, **a):
+        queued.append((cmd, a))
+        return "#7"
+    monkeypatch.setattr(tc, "_queue_and_wait", fake_queue)
+    conn = store.connect(tmp_path / "t.db")
+    now = int(time.time() * 1000)
+    # Long Aster on a negative Aster rate: the settlement PAYS the long 16bp.
+    r = _row(aster_rate=-0.0016, hl_rate=0.0001, aster_hist_rate=-0.0016, hl_hist_rate=0.0001)
+    assert r.direction == -1
+    r.next_aster_ms = now + 150 * 60_000
+    d = r.to_dict()
+    out = await tc.cmd_enter(conn, ["XYZ", "500", "at=window"], lambda rows, q: d, [d])
+    s = store.kv_get(conn, "sched-enter-XYZ")
+    assert "scheduled for" in out and "the hour before Aster settles" in out and "pays long Aster / short HL +16.0bp" in out
+    assert s["window"] and s["at"] == pytest.approx(r.next_aster_ms - 3_600_000, abs=1000)
+    assert s["args"]["minutes"] == pytest.approx(59, abs=0.2) and not queued
+    # Inside the window already: goes now, timeout capped at the settlement.
+    store.kv_set(conn, "sched-enter-XYZ", None)
+    d["next_aster_ms"] = now + 20 * 60_000
+    out = await tc.cmd_enter(conn, ["XYZ", "500", "at=window"], lambda rows, q: d, [d])
+    assert "in the window now" in out and queued[0][1]["minutes"] == pytest.approx(19, abs=0.2)
+    # A settlement that CHARGES the side: refused, at=after suggested.
+    c = _row(aster_rate=0.0016, hl_rate=0.0003, aster_hist_rate=0.0016, hl_hist_rate=0.0003).to_dict()
+    c["next_aster_ms"] = now + 150 * 60_000
+    out = await tc.cmd_enter(conn, ["XYZ", "500", "long", "at=window"], lambda rows, q: c, [c])
+    assert "is for a settlement that PAYS your side" in out and "at=after" in out
+
+
+async def test_trader_skips_a_window_entry_whose_settlement_no_longer_pays(tmp_path, monkeypatch):
+    import json as _json
+    import store
+    import trader as trmod
+    now = int(time.time() * 1000)
+    settle = now + 30 * 60_000
+    row = {"key": "XYZ", "aster_now_h": 0.0002, "hl_now_h": 0.0, "aster_interval_h": 8.0, "next_aster_ms": settle}
+    snap = tmp_path / "snap.json"
+    snap.write_text(_json.dumps({"rows": [row]}))
+    monkeypatch.setattr(config, "FUNDING_SNAPSHOT_FILE", snap)
+    conn = store.connect(tmp_path / "t.db")
+    ran, alerts = [], []
+
+    class N:
+        async def alert(self, m):
+            alerts.append(m)
+    t = trmod.Trader.__new__(trmod.Trader)
+    t.conn, t.n = conn, N()
+
+    async def run_command(cmd, a):
+        ran.append(cmd)
+        return "#1"
+    t.run_command = run_command
+    sched = {"cmd": "enter", "args": {"notional": 500.0}, "at": now - 1, "window": True, "direction": -1,
+             "settle_ms": settle}
+    store.kv_set(conn, "sched-enter-XYZ", sched)
+    await t._run_scheduled_entries()                     # rate turned positive: now CHARGES the long
+    assert not ran and "window entry NOT started" in alerts[-1] and "charges" in alerts[-1]
+    row["aster_now_h"] = -0.0002
+    snap.write_text(_json.dumps({"rows": [row]}))
+    store.kv_set(conn, "sched-enter-XYZ", sched)
+    await t._run_scheduled_entries()
+    assert ran == ["enter"]

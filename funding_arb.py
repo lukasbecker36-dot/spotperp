@@ -340,7 +340,7 @@ def settlement_line(s: dict | None, always: bool = False) -> str:
         tail = ": wait until just after it to enter" if s["soon"] else ""
         return f"{head} {s['bp']:.1f}bp ({s['interval']:g}h worth, at today's rate) {when}{hrs}{tail}"
     head = "💰 ASTER FUNDING PAYS YOU" if s["soon"] else "next Aster settlement pays you"
-    tail = ": entering before it collects it" if s["soon"] else ""
+    tail = ": entering before it collects it (/enter ... at=window)" if s["soon"] else ""
     return f"{head} +{s['bp']:.1f}bp ({s['interval']:g}h worth, at today's rate) {when}{tail}"
 
 

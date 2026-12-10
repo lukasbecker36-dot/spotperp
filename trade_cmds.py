@@ -29,7 +29,7 @@ TRADE_HELP = """— trading (live, the two arb sub-accounts) —
 /auto ID|SYMBOL [off] — one-shot passive exit when the exit-opportunity alert fires
 /orders — managed positions and working entries/exits · /trades [n] — closed arbs · /fills [ID|SYMBOL] — one position's fills · /entrystats [days] — quoted vs achieved entry edge by maker venue
 /yes — within 30s of a ⚡ FAST MARKET prompt: pull the working maker order and hold until HL calms (advisory: no reply = it carries on)
-/enter ... at=after — start just after Aster's next settlement (an entry is NOT started within 60m of a settlement that charges its direction unless at= or force) · /cancel SYMBOL drops a scheduled entry
+/enter ... at=window — start the hour before Aster's next settlement when it PAYS your side (collect the lump, skip HL's hours before it; finishes by the settlement) · at=after — start just after it (an entry is NOT started within 60m of a settlement that charges its direction unless at= or force) · /cancel SYMBOL drops a scheduled entry
 /pnl — realised P&L (today, 7d, all time) · /recompute ID|SYMBOL — re-derive the entry edge from the fills · /remove ID|SYMBOL YES — stop tracking a position closed by hand
 /assetmode [single|multi] — the Aster sub-account's asset mode (no arg: show it). Isolated entries need single
 /flatten YES — close everything now (taker)"""
@@ -85,6 +85,32 @@ async def _gated(conn, cmd: str, a: dict, row: dict, direction: int, kv: dict, f
     ASTER_FUNDING_SOON_MINUTES (UMA #12 entered 9 minutes before one), or at= schedules it.
     Returns (queued result, None) or (None, the reply to send instead)."""
     s = fa.aster_settlement(row, direction)
+    if kv.get("at", "").lower() == "window":
+        # In for the settlement that PAYS you, out of HL's hours before it (e.g. long Aster on a negative
+        # Aster rate): start ENTRY_WINDOW_MINUTES before it, finish by it.
+        if not s:
+            return None, "no Aster settlement time for this pair yet"
+        if s["bp"] <= 0:
+            return None, (f"at=window is for a settlement that PAYS your side; Aster's next one ({s['at']}) "
+                          f"charges {_dir(direction)} {s['bp']:.1f}bp. at=after starts just after it instead.")
+        settle = int(row["next_aster_ms"])
+        at = max(store.now_ms(), settle - int(config.ENTRY_WINDOW_MINUTES * 60_000))
+        a = dict(a, minutes=round(min(a.get("minutes") or config.ENTRY_TIMEOUT_MINUTES,
+                                      (settle - at) / 60_000 - 1), 1))
+        if a["minutes"] < 2:
+            return None, f"too close to Aster's {s['at']} settlement to enter in time; try the next window"
+        note = (f" Aster's {s['at']} settlement pays {_dir(direction)} +{s['bp']:.1f}bp ({s['interval']:g}h "
+                f"worth, at today's rate); the entry runs until {a['minutes']:.0f}m later at most, finishing "
+                f"before it.")
+        if at <= store.now_ms() + 30_000:               # already inside the window: go now
+            return f"{await _queue_and_wait(conn, cmd, **a)} — in the window now.{note}", None
+        store.kv_set(conn, SCHED_ENTER_KEY.format(row["key"]),
+                     {"cmd": cmd, "args": a, "at": at, "made": store.now_ms(), "window": True,
+                      "direction": direction, "settle_ms": settle})
+        return None, (f"{row['key']}: {'add' if cmd == 'add' else 'entry'} of ${a['notional']:,.0f} a leg "
+                      f"({_dir(direction)}) scheduled for {_when(at)}, the hour before Aster settles.{note} "
+                      f"If the rate no longer pays you by then it won't start. /orders shows it, "
+                      f"/cancel {row['key']} drops it.")
     if "at" in kv:
         if kv["at"].lower() == "after":
             if not row.get("next_aster_ms"):
@@ -94,7 +120,7 @@ async def _gated(conn, cmd: str, a: dict, row: dict, direction: int, kv: dict, f
             try:
                 at = resolve_at(kv["at"], row, direction)
             except ValueError as e:
-                return None, f"at=: {e} (after | HH:MM UTC | +90m)"
+                return None, f"at=: {e} (window | after | HH:MM UTC | +90m)"
         store.kv_set(conn, SCHED_ENTER_KEY.format(row["key"]), {"cmd": cmd, "args": a, "at": at,
                                                                   "made": store.now_ms()})
         return None, (f"{row['key']}: {'add' if cmd == 'add' else 'entry'} of ${a['notional']:,.0f} a leg "
@@ -110,7 +136,7 @@ async def _gated(conn, cmd: str, a: dict, row: dict, direction: int, kv: dict, f
 async def cmd_enter(conn, args: list[str], find_row, rows) -> str:
     pos, kv = _kv_args(args)
     usage = ("usage: /enter SYMBOL NOTIONAL [min_edge_bp] [maker=hl|aster] [lev=N] [mins=N] [long|short] "
-             "[at=after|HH:MM|+90m] [force]")
+             "[at=window|after|HH:MM|+90m] [force]")
     if len(pos) < 2:
         return usage
     row = find_row(rows, pos[0])
