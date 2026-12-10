@@ -114,6 +114,9 @@ FUNDING_HOLD_HOURS = float(os.environ.get("FUNDING_HOLD_HOURS", "168"))
 # /screen's score: bp from entering NOW and holding this long — the basis you lock in at entry plus the
 # pair's typical good exit (24h p90 of its exit edge), less round-trip fees, plus the funding carry over
 # the hold. The basis is a one-off, funding a stream: they only compare over a stated horizon.
+# /screen scores the HL-maker entry edge HELD over this long (the worst of the scans in the window), not one
+# scan's flicker: a level has to last before it ranks a pair.
+SCREEN_EDGE_HOLD_SECONDS = _f("SCREEN_EDGE_HOLD_SECONDS", 120)
 SCREEN_SCORE_HOLD_HOURS = float(os.environ.get("SCREEN_SCORE_HOLD_HOURS", "24"))
 FUNDING_ALERT_MIN_APR = float(os.environ.get("FUNDING_ALERT_MIN_APR", "0.25"))
 FUNDING_ALERT_MIN_VOLUME_USD = float(os.environ.get("FUNDING_ALERT_MIN_VOLUME_USD", "500000"))

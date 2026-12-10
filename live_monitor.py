@@ -66,6 +66,7 @@ class Engine:
             pass
         self.basis = basis.BasisHistory()
         self.basis_stats_ms = 0
+        self.edge_hold = fa.EdgeHold()
         self.books = Books(session)                       # HL touch for the pairs that matter (websocket)
         try:
             self.alerts = fa.AlertState.load(json.loads(config.FUNDING_ALERT_STATE_FILE.read_text()))
@@ -150,6 +151,7 @@ class Engine:
         for r in rows:                                   # judged with the operator's /alert settings
             r.why_not = fa.why_not(r, settings["min_apr"], settings["min_vol"])
             r.alertable = not r.why_not
+        self.edge_hold.update(rows, now)                 # /screen scores levels that have held, not flickers
         rows.sort(key=lambda r: (r.direction == 0, -r.net_apr))
         self.rows = rows
         _write_json(config.FUNDING_SNAPSHOT_FILE, {

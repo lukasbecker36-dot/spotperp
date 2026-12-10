@@ -346,3 +346,34 @@ async def test_engine_streams_hl_touch_for_positions_and_the_top_of_the_board(tm
         rows.append(r)
     await e._watch_touch(rows)
     assert e.books.hl_coins == {"HELD", "B", "C"}                     # the position + the best 2 by net
+
+
+def test_screen_scores_the_entry_edge_held_for_two_minutes(monkeypatch):
+    monkeypatch.setattr(config, "SCREEN_EDGE_HOLD_SECONDS", 120)
+    from types import SimpleNamespace as NS
+    hold = fa.EdgeHold()
+
+    def row(hl_mid):                                   # Aster 100/100.02; HL maker edge moves with HL mid
+        return NS(key="XYZ", aster_bid=100.0, aster_ask=100.02, hl_bid=hl_mid - 0.01, hl_ask=hl_mid + 0.01,
+                  hl_mid=hl_mid, hl_tbid=0.0, hl_task=0.0, held={})
+    # short Aster entry edge = Aster bid / HL mid - 1: +10bp, then a one-scan spike to +30bp
+    r0 = row(99.90)
+    hold.update([r0], 0)
+    assert r0.held["secs"] == 0                        # just seen: not held yet
+    r1 = row(99.90)
+    hold.update([r1], 60_000)
+    r2 = row(99.70)                                    # the spike
+    hold.update([r2], 120_000)
+    assert r2.held["secs"] >= 120
+    assert r2.held["enter1"] == pytest.approx(10.0, abs=0.05)      # the spike didn't hold: +10 scores
+    r3 = row(99.70)
+    hold.update([r3], 180_000)
+    assert r3.held["enter1"] == pytest.approx(10.0, abs=0.05)      # the -120s scan is still +10
+    r4 = row(99.70)
+    hold.update([r4], 240_000)
+    assert r4.held["enter1"] == pytest.approx(30.1, abs=0.1)       # +30 held for 2 minutes: now it counts
+    d = {**vars(r4), "direction": 1, "gap_now_h": 0.0001, "est_gap_h": 0.0, "kind": "coin"}
+    sc = fa.screen_score(d, None)
+    assert sc["held"] and sc["entry_now"] == pytest.approx(30.1, abs=0.1)
+    d0 = {**vars(r0), "direction": 1, "gap_now_h": 0.0001, "est_gap_h": 0.0, "kind": "coin"}
+    assert not fa.screen_score(d0, None)["held"]

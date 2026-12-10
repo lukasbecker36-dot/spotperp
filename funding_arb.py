@@ -112,6 +112,9 @@ class Row:
     hl_oi_capped: bool = False    # HL open interest at its cap: HL refuses new positions, so untradeable
     hl_tbid: float = 0.0          # HL's ACTUAL best bid/ask, where streamed (open positions + top of the
     hl_task: float = 0.0          # board); 0 otherwise — an HL maker order rests here, not at the mid
+    # HL-maker edges held over SCREEN_EDGE_HOLD_SECONDS (EdgeHold): "enter1"/"enter-1"/"exit1"/"exit-1" by
+    # direction, the worst of the scans in the window; "secs" = how far back the scans go.
+    held: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -328,6 +331,39 @@ def format_faded(r: Row, prev: dict, now_ms: int) -> str:
             f"3d {apr(r.gap_3d_h)}.")
 
 
+class EdgeHold:
+    """Per pair, the HL-maker entry/exit edges of recent scans; held() = the worst of each over the last
+    `hold_s` — the level that has lasted that long, so one scan's flicker can't move /screen."""
+
+    def __init__(self, hold_s: float | None = None):
+        self.hold_s = config.SCREEN_EDGE_HOLD_SECONDS if hold_s is None else hold_s
+        self.hist: dict[str, list[tuple[int, dict]]] = {}
+
+    def update(self, rows: list, now_ms: int) -> None:
+        keep_ms = (self.hold_s + 90) * 1000             # slack: the scan just before the window's start
+        seen = set()
+        for r in rows:
+            q = basis.quad(r.aster_bid, r.aster_ask, r.hl_bid, r.hl_ask, r.hl_mid, r.hl_tbid, r.hl_task)
+            if q is None:
+                continue
+            e = {f"{ph}{d}": basis.maker_now(q, d, ph)[0] for d in (1, -1) for ph in ("enter", "exit")}
+            h = self.hist.setdefault(r.key, [])
+            h.append((now_ms, e))
+            h[:] = [x for x in h if now_ms - x[0] <= keep_ms]
+            seen.add(r.key)
+            # The window: scans within hold_s, plus the newest one at/before its start, so the level is
+            # known to have held across the whole window (with a 60s scan: now, -60s, -120s).
+            inside = [x for x in h if now_ms - x[0] < self.hold_s * 1000]
+            before = [x for x in h if now_ms - x[0] >= self.hold_s * 1000]
+            win = before[-1:] + inside
+            held = {k: min(x[1][k] for x in win) for k in e}
+            held["secs"] = (now_ms - win[0][0]) / 1000
+            r.held = held
+        for k in list(self.hist):
+            if k not in seen:
+                del self.hist[k]
+
+
 def screen_score(r: dict, bstats: dict | None, hold_h: float | None = None) -> dict | None:
     """The /screen score for a snapshot row, in bp, for entering NOW and holding `hold_h`:
 
@@ -346,6 +382,13 @@ def screen_score(r: dict, bstats: dict | None, hold_h: float | None = None) -> d
         return None
     entry_now, _ = basis.maker_now(q, d, "enter")
     exit_now, _ = basis.maker_now(q, d, "exit")
+    # Score on the level that has HELD for SCREEN_EDGE_HOLD_SECONDS (worst of the window's scans); a pair
+    # seen for less than that scores on what it has, marked.
+    held = r.get("held") or {}
+    held_ok = held.get("secs", 0) >= config.SCREEN_EDGE_HOLD_SECONDS
+    if held.get(f"enter{d}") is not None:
+        entry_now = held[f"enter{d}"]
+        exit_now = held.get(f"exit{d}", exit_now)
     ent, _ = basis.maker_pcts(bstats, d, "enter")
     ext, ext_how = basis.maker_pcts(bstats, d, "exit")
     exit_ref = ext[2] if ext else exit_now
@@ -356,7 +399,8 @@ def screen_score(r: dict, bstats: dict | None, hold_h: float | None = None) -> d
     return {"direction": d, "entry_now": entry_now, "entry_p10": ent[0] if ent else None,
             "entry_p90": ent[2] if ent else None, "exit_now": exit_now, "exit_p90": ext[2] if ext else None,
             "exit_ref": exit_ref, "fees": fees, "carry_h": carry_h, "carry": carry,
-            "score": entry_now + exit_ref - fees + carry, "history": bool(ext), "priced": ext_how}
+            "score": entry_now + exit_ref - fees + carry, "history": bool(ext), "priced": ext_how,
+            "held": held_ok}
 
 
 def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_all: bool = False,
@@ -385,14 +429,16 @@ def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_al
         ex = (f"{_b(sc['exit_p90'])}{'' if sc['priced'] == 'touch' else '*'}" if sc["history"]
               else f"{_b(sc['exit_now'])}?")
         flag = "ALERT" if r["alertable"] else ("no gap" if not r["direction"] else r["why_not"][:16])
-        lines.append(f"{r['key'][:9]:<10}{short_dir(sc['direction']):<11}{sc['score']:>+6.0f}{_b(sc['entry_now']):>6}"
+        lines.append(f"{r['key'][:9]:<10}{short_dir(sc['direction']):<11}{sc['score']:>+6.0f}{_b(sc['entry_now']) + ('' if sc['held'] else '~'):>6}"
                      f"{rng:>10}{ex:>8}{apr(sc['carry_h']):>6}{_usd_short(min(r['aster_vol'], r['hl_vol'])):>6}  "
                      f"{flag}")
     lines += [
         "-" * 70,
-        f"score = entry edge now + exit edge 24h p90 - round-trip fees + carry x {hold:g}h, in bp. The basis "
+        f"score = entry edge held {config.SCREEN_EDGE_HOLD_SECONDS / 60:g}m + exit edge 24h p90 - round-trip fees + carry x {hold:g}h, in bp. The basis "
         "is a ONE-OFF you capture once; funding is a STREAM.",
-        "Edges are HL-maker (rest on HL, take Aster), + = in your favour. entry = edge if you enter now; "
+        "Edges are HL-maker (rest on HL, take Aster), + = in your favour. entry = the entry edge HELD over the "
+        f"last {config.SCREEN_EDGE_HOLD_SECONDS / 60:g}m (the worst of those scans; '~' = pair seen for less, "
+        "so far); "
         "24h ent = that edge's 24h p10/p90 — entry near its p90 is the rich end, a good moment; near p10 "
         "you are entering at the cheap end.",
         "exitP90 = the exit edge's 24h p90: where a patient exit has reached in the last day, at HL's actual "
