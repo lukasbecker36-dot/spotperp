@@ -143,7 +143,11 @@ def _isnum(s: str) -> bool:
 
 
 async def cmd_exit(conn, args: list[str], find_row, rows) -> str:
-    usage = "usage: /exit ID|SYMBOL now [qty] | passive [target_bp] [qty] | cancel"
+    usage = "usage: /exit ID|SYMBOL now [qty] | passive [target_bp] [qty] [maker=hl|aster] | cancel"
+    args, kv = _kv_args(args)
+    maker = kv.get("maker", "").lower() or None
+    if maker not in (None, "hl", "aster"):
+        return usage
     if len(args) < 2:
         return usage
     p = store.find(conn, args[0])
@@ -163,7 +167,7 @@ async def cmd_exit(conn, args: list[str], find_row, rows) -> str:
             qty = _qty(rest[1] if target is not None and len(rest) > 1 else
                        (rest[0] if rest and target is None else None), row)
             return f"#{p['id']} {p['key']}: " + await _queue_and_wait(conn, "exit", pid=p["id"], mode="passive",
-                                                                       target=target, qty=qty)
+                                                                       target=target, qty=qty, maker=maker)
     except ValueError as e:
         return f"{usage} ({e})"
     return usage
@@ -239,7 +243,11 @@ def entry_view(p, row: dict | None, bstats: dict | None) -> list[str]:
     tt_pc = basis.edge_pcts(((bstats or {}).get(lg["enter_tt"]) or {}).get("24h"), "enter_tt", d)
     out = [f"  entry floor {_b(floor)}bp (each hedged clip must clear it; resting on {p['maker'].upper()})"]
     if q:
-        gap = (f" — {mk_now - floor:+.1f}bp vs floor" + (" ✅ fills hedge" if mk_now >= floor else " (waiting)")
+        rest_at = floor + config.ENTRY_KEEP_BUFFER_BPS
+        gap = ((f" — resting (rests from {_b(rest_at)}: floor {_b(floor)} + {config.ENTRY_KEEP_BUFFER_BPS:g} buffer)"
+                if mk_now >= rest_at else
+                f" — {rest_at - mk_now:.1f}bp short of {_b(rest_at)} (floor {_b(floor)} + "
+                f"{config.ENTRY_KEEP_BUFFER_BPS:g} buffer): not resting, waiting")
                if mk_now is not None else "")
         out.append(f"  entry edge now: {name} {_b(mk_now)} · T/T {_b(tt_now)}bp{gap}")
     else:
@@ -253,38 +261,49 @@ def entry_view(p, row: dict | None, bstats: dict | None) -> list[str]:
 
 def exit_view(p, row: dict | None, bstats: dict | None) -> list[str]:
     """Where a position's exit stands, as EDGE (+ = in your favour, same as /exit passive's target): the
-    target, the exit edge now (taker both ways and HL maker, from the engine's last scan), and its 24h
-    p10/p50/p90 — so you can see how far off the target is and whether it is a level the pair reaches."""
+    target, the exit edge now on every route — the one this position's passive exit rests on first, which
+    is what the target is checked against — and the 24h p10/p50/p90, so you can see how far off the
+    target is and whether it is a level the pair reaches."""
     d = p["direction"]
     lg = basis.legs(d)
     q = _quad(row)
-    now = {"exit_tt": basis.edge(q[lg["exit_tt"]], "exit", d), "exit_mk": basis.maker_now(q, d, "exit")[0]} if q else {}
+    now = {}
+    if q:
+        am_v = q.get(lg["exit_am"], basis.NAN)
+        now = {"T/T": basis.edge(q[lg["exit_tt"]], "exit", d), "HLmk": basis.maker_now(q, d, "exit")[0],
+               "Astmk": basis.edge(am_v, "exit", d) if am_v == am_v else None}
     mk_pc, mk_how = basis.maker_pcts(bstats, d, "exit")
-    pcs = {"exit_tt": basis.edge_pcts(((bstats or {}).get(lg["exit_tt"]) or {}).get("24h"), "exit_tt", d),
-           "exit_mk": mk_pc}
-    # The series that matches how this position exits: HL maker if it rests on HL, else taker both ways
-    # (an Aster-maker exit fills a little better than T/T; there is no Aster-maker history).
-    k = "exit_mk" if p["maker"] == "hl" else "exit_tt"
-    name = "HLmk" if k == "exit_mk" else "T/T"
+    pcs = {"T/T": basis.edge_pcts(((bstats or {}).get(lg["exit_tt"]) or {}).get("24h"), "exit_tt", d),
+           "HLmk": mk_pc, "Astmk": basis.aster_maker_pcts(bstats, d, "exit")}
+    # The route this position's passive exit rests on (its maker venue): the target is checked against it.
+    k = "Astmk" if p["maker"] == "aster" else "HLmk"
+    other = "HLmk" if k == "Astmk" else "Astmk"
     if p["exit_mode"] == "passive":
         tgt = p["exit_target_bps"]
-        target_line = (f"exit target {_b(tgt)}bp (passive exit working)" if tgt is not None
-                       else "passive exit working at any edge")
+        target_line = (f"exit target {_b(tgt)}bp on {k} (passive exit resting on {p['maker'].upper()})"
+                       if tgt is not None else f"passive exit working at any edge, resting on {p['maker'].upper()}")
     elif p["exit_mode"] == "now":
         tgt, target_line = None, "closing now (taker)"
     else:
-        p90 = (pcs[k] or [None] * 3)[2]
+        p90 = (pcs["HLmk"] or [None] * 3)[2]
         tgt = None
         target_line = ("no exit target set — the exit alert" + (" and /auto" if p["auto_exit"] else "")
-                       + f" watch for the {name} exit edge at its 24h p90 ({_b(p90)}bp)")
+                       + f" watch for the HLmk exit edge at its 24h p90 ({_b(p90)}bp)")
     out = [f"  {target_line}"]
     if now:
-        gap = f" — {tgt - now[k]:+.1f}bp to target" if tgt is not None else ""
-        out.append(f"  exit edge now: T/T {_b(now['exit_tt'])} · HLmk {_b(now['exit_mk'])}bp{gap}")
+        gap = ""
+        if tgt is not None and now.get(k) is not None:
+            short = tgt - now[k]
+            gap = (f" — {k} {short:.1f}bp short of target (waiting)" if short > 0
+                   else f" — {k} at/over target: placing")
+            if short > 0 and now.get(other) is not None and now[other] >= tgt:
+                gap += (f"; {other} is {now[other]:+.1f}, over target — /exit {p['id']} cancel, then "
+                        f"/exit {p['id']} passive {_b(tgt)} maker={'hl' if other == 'HLmk' else 'aster'}")
+        out.append("  exit edge now: " + " · ".join(f"{n} {_b(v)}" + ("bp" if v is not None else "")
+                                                     for n, v in now.items()) + gap)
     else:
         out.append("  exit edge now: no prices (engine snapshot missing)")
-    rng = [f"{lbl} " + ("/".join(_b(x) for x in pcs[key]) if pcs[key] else "-")
-           for lbl, key in (("T/T", "exit_tt"), ("HLmk", "exit_mk"))]
+    rng = [f"{n} " + ("/".join(_b(x) for x in pcs[n]) if pcs[n] else "-") for n in ("T/T", "HLmk", "Astmk")]
     out.append(f"  exit edge 24h p10/50/90: {' · '.join(rng)}"
                + (" (HLmk at HL mid: best bid/ask history still building)" if mk_how == "mid" else ""))
     return out

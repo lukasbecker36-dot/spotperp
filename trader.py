@@ -177,8 +177,10 @@ class Trader:
             if a["mode"] == "now":
                 self.ex.spawn(p["id"], self.ex.run_exit_now(p["id"], a.get("qty")))
             else:
+                if a.get("maker"):                      # rest the exit on this venue (and later ones)
+                    store.update(self.conn, p["id"], maker=a["maker"])
                 self.ex.spawn(p["id"], self.ex.run_exit_passive(p["id"], a.get("target"), a.get("qty")))
-            return "started"
+            return "started" + (f", resting on {a['maker'].upper()}" if a.get("maker") and a["mode"] != "now" else "")
         if cmd == "auto":
             store.update(self.conn, p["id"], auto_exit=int(a["on"]))
             return "armed" if a["on"] else "disarmed"

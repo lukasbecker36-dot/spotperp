@@ -137,9 +137,16 @@ def test_orders_shows_exit_target_edge_now_and_its_24h_range(tmp_path):
            "hl_mid": 0.31}
     st = {"aa_hm": {"24h": [-4.0, 1.0, 6.0]}, "aa_hb": {"24h": [-2.0, 3.0, 8.0]}}
     out = tc.cmd_orders(conn, [row], {"AERO": st})
-    assert "exit target -2.0bp (passive exit working)" in out
-    assert "HLmk -5.0bp — +3.0bp to target" in out
-    assert "exit edge 24h p10/50/90: T/T -8.0/-3.0/+2.0 · HLmk -6.0/-1.0/+4.0" in out
+    assert "exit target -2.0bp on HLmk (passive exit resting on HL)" in out
+    assert "HLmk -5.0bp · Astmk - — HLmk 3.0bp short of target (waiting)" in out
+    assert "exit edge 24h p10/50/90: T/T -8.0/-3.0/+2.0 · HLmk -6.0/-1.0/+4.0 · Astmk -" in out
+    # Resting on Aster while HL is already over the target (XAI #9): say so, and how to switch.
+    store.update(conn, pid, maker="aster", exit_target_bps=-2.5)
+    row_t = dict(row, hl_tbid=0.3099, hl_task=0.3101)
+    out = tc.cmd_orders(conn, [row_t], {"AERO": st})
+    assert "exit target -2.5bp on Astmk (passive exit resting on ASTER)" in out and "Astmk 0.7bp short" in out
+    assert f"HLmk is -1.8, over target — /exit {pid} cancel, then /exit {pid} passive -2.5 maker=hl" in out
+    store.update(conn, pid, maker="hl", exit_target_bps=-2.0)
     # No exit working: say what watches it instead.
     # Nothing working: not listed in /orders beyond its id.
     store.update(conn, pid, state=store.OPEN, exit_mode=None, exit_target_bps=None, auto_exit=1)
@@ -248,7 +255,7 @@ def test_orders_shows_working_entry_floor_and_edge_now(tmp_path):
     st = {"ab_hm": {"24h": [-4.0, 1.0, 6.0]}, "ab_ha": {"24h": [-9.0, -3.0, 2.0]}}
     out = tc.cmd_orders(conn, [row], {"AERO": st})
     assert "entry floor +4.0bp" in out
-    assert "entry edge now: HLmk +3.2 · T/T -3.2bp — -0.8bp vs floor (waiting)" in out
+    assert "entry edge now: HLmk +3.2 · T/T -3.2bp — 2.8bp short of +6.0 (floor +4.0 + 2 buffer): not resting" in out
     assert "entry edge 24h p10/50/90: HLmk -4.0/+1.0/+6.0 · T/T -9.0/-3.0/+2.0 (HLmk at HL mid" in out
     store.update(conn, pid, maker="aster")
     out = tc.cmd_orders(conn, [row], {"AERO": st})
@@ -266,3 +273,14 @@ def test_fills_defaults_to_the_most_recently_traded_position(tmp_path):
     assert tc.cmd_fills(conn, []).startswith(f"#{p8} INIT")
     store.update(conn, p8, state=store.CLOSED)
     assert tc.cmd_fills(conn, ["init"]).startswith(f"#{p8} INIT")                  # closed: still found by symbol
+
+
+async def test_exit_passive_takes_a_maker_venue(tmp_path, monkeypatch):
+    conn = store.connect(tmp_path / "t.db")
+    monkeypatch.setattr(tc, "_queue_and_wait", _fake_queue)
+    pid = store.create(conn, key="AERO", aster_symbol="AEROUSDT", hl_coin="AERO", kind="coin", direction=1,
+                       maker="aster", state=store.OPEN, target_notional=300.0)
+    out = await tc.cmd_exit(conn, [str(pid), "passive", "0", "maker=hl"], find_row, [ROW])
+    a = json.loads(out.split(": ", 1)[1])
+    assert a["mode"] == "passive" and a["target"] == 0.0 and a["maker"] == "hl"
+    assert "usage" in await tc.cmd_exit(conn, [str(pid), "passive", "maker=x"], find_row, [ROW])
