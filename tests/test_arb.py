@@ -530,3 +530,40 @@ async def test_keep_buffer_stops_placing_at_the_floor(env, monkeypatch):
     store.update(conn, pid, timeout_min=0.002)
     await ex.run_entry(pid)
     assert not h.orders and store.get(conn, pid)["state"] == store.CANCELLED
+
+
+async def test_resting_exit_pulled_at_once_when_edge_drops_under_target(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)                                     # long Aster / short HL
+    await ex.run_entry(pid)
+    monkeypatch.setattr(config, "REPRICE_MIN_SECONDS", 1000.0)       # ordinary repricing can't fire
+    monkeypatch.setattr(config, "EXIT_PASSIVE_MAX_HOURS", 0.00005)    # ~0.2s, then give up
+    h.fill_per_query = 0.0
+    n0 = len(h.orders)
+    real_query, queries, cancels = h.query, [], []
+
+    async def query(sym, oid):
+        queries.append(oid)
+        books.set("aster", "XYZUSDT", 99.90, 99.92)                   # Aster bid drops: exit edge -10bp
+        return await real_query(sym, oid)
+    real_cancel = h.cancel
+
+    async def cancel(sym, oid):
+        cancels.append(oid)
+        return await real_cancel(sym, oid)
+    h.query, h.cancel = query, cancel
+    # exit = sell Aster bid 99.98 / buy HL at its bid 100.00: -2bp; target -5 rests (≥ -5 + 0 buffer)
+    await ex.run_exit_passive(pid, -5.0, None)
+    assert len(h.orders) == n0 + 1 and len(cancels) == 1 and len(queries) <= 2
+    assert store.get(conn, pid)["state"] == store.OPEN                 # nothing filled: still open
+
+
+async def test_exit_buffer_stops_placing_at_the_target(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)
+    await ex.run_entry(pid)
+    monkeypatch.setattr(config, "ENTRY_KEEP_BUFFER_BPS", 2.0)
+    monkeypatch.setattr(config, "EXIT_PASSIVE_MAX_HOURS", 0.00005)
+    n0 = len(h.orders)
+    await ex.run_exit_passive(pid, -3.0, None)        # edge -2 < -3 + 2: never placed
+    assert len(h.orders) == n0

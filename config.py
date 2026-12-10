@@ -83,7 +83,8 @@ REPRICE_MIN_SECONDS = _f("REPRICE_MIN_SECONDS", 2.0)
 # by this much; once it doesn't, it is cancelled AT ONCE (no REPRICE_MIN_SECONDS wait): a stale order
 # resting below the floor is what gets picked off (INIT #8, 23:37: HL bid hit after Aster's bid dropped).
 ENTRY_KEEP_BUFFER_BPS = _f("ENTRY_KEEP_BUFFER_BPS", 2.0)
-# Loop interval while an entry order rests: spot fills and edge collapses fast. HL order state comes from
+# (Applies to passive exits with a target too: target + buffer.)
+# Loop interval while an entry (or passive exit) order rests: spot fills and edge collapses fast. HL order state comes from
 # the websocket (REST cross-check at most every 20s); Aster queries are weight 1.
 ENTRY_RESTING_POLL_SECONDS = _f("ENTRY_RESTING_POLL_SECONDS", 0.25)
 GUARD_INTERVAL_SECONDS = _f("GUARD_INTERVAL_SECONDS", 30)

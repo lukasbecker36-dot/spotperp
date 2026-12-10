@@ -585,7 +585,10 @@ class Executor:
             px = mb.join(m_side)
             ref = tb.touch(t_side)
             a_px, h_px = (px, ref) if m == "aster" else (ref, px)
-            edge_ok = target is None or am.edge_bps(a_px, h_px, d, "exit") >= target
+            # Same protection as entries: place/keep only while the edge clears target + buffer (XAI #9
+            # 08:13: HL bid hit as Aster's bid fell 11bp; it closed at -11.1 against a 0 target).
+            keep_at = None if target is None else target + config.ENTRY_KEEP_BUFFER_BPS
+            edge_ok = keep_at is None or am.edge_bps(a_px, h_px, d, "exit") >= keep_at
             size = am.floor_qty(min(remaining, config.ENTRY_MAX_CLIP_USD / px), step)
             if size * px < min_usd:                         # last bit under the venue minimum: take it
                 size = am.floor_qty(remaining, step)
@@ -609,12 +612,17 @@ class Executor:
                 absorb(st)
                 if not st.is_open:
                     order = None
-                elif ((px != order_px or not edge_ok)
-                      and time.monotonic() - last_reprice >= config.REPRICE_MIN_SECONDS):
-                    absorb(await mt.cancel(m_sym, order.order_id))
-                    order = None
+                else:
+                    # The order AS IT RESTS against the other venue's touch now: under target + buffer →
+                    # pull it at once (no REPRICE_MIN_SECONDS wait).
+                    oa, oh = (order_px, ref) if m == "aster" else (ref, order_px)
+                    stale = keep_at is not None and am.edge_bps(oa, oh, d, "exit") < keep_at
+                    if stale or ((px != order_px or not edge_ok)
+                                 and time.monotonic() - last_reprice >= config.REPRICE_MIN_SECONDS):
+                        absorb(await mt.cancel(m_sym, order.order_id))
+                        order = None
             await hedge()
-            await asyncio.sleep(config.POLL_SECONDS)
+            await asyncio.sleep(config.ENTRY_RESTING_POLL_SECONDS if order is not None else config.POLL_SECONDS)
         await self._finish_exit(pid, f"passive exit {why}")
 
     async def _finish_exit(self, pid: int, why: str) -> None:
