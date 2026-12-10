@@ -421,8 +421,24 @@ async def test_enter_reply_warns_about_a_near_aster_charge(tmp_path, monkeypatch
     r = _row(aster_rate=-0.0004, hl_rate=-0.0005, aster_hist_rate=-0.0004, hl_hist_rate=-0.0005)
     r.next_aster_ms = int(time.time() * 1000) + 5 * 60_000
     d = r.to_dict()
-    out = await tc.cmd_enter(store.connect(tmp_path / "t.db"), ["XYZ", "300"], lambda rows, q: d, [d])
+    conn = store.connect(tmp_path / "t.db")
+    out = await tc.cmd_enter(conn, ["XYZ", "300"], lambda rows, q: d, [d])
+    assert out.startswith("NOT started: ⚠️ ASTER FUNDING CHARGES YOU -4.0bp") and "at=after" in out
+    out = await tc.cmd_enter(conn, ["XYZ", "300", "force"], lambda rows, q: d, [d])
     assert "entering XYZ short Aster / long HL" in out and "⚠️ ASTER FUNDING CHARGES YOU -4.0bp" in out
+    out = await tc.cmd_enter(conn, ["XYZ", "300", "at=after"], lambda rows, q: d, [d])
+    assert "entry of $300 a leg (short Aster / long HL) scheduled for" in out
+    s = store.kv_get(conn, "sched-enter-XYZ")
+    assert s["cmd"] == "enter" and s["at"] == r.next_aster_ms + 120_000 and s["args"]["direction"] == 1
+    assert "⏰ scheduled entry XYZ $300 a leg" in tc.cmd_orders(conn, [d], {})
+    assert "scheduled entry for XYZ dropped" in await tc.cmd_simple(conn, "cancel", ["XYZ"])
+    assert store.kv_get(conn, "sched-enter-XYZ") is None
+    # A settlement that PAYS: no hold-off.
+    p = _row()
+    p.next_aster_ms = int(time.time() * 1000) + 5 * 60_000
+    dp = p.to_dict()
+    out = await tc.cmd_enter(conn, ["XYZ", "300"], lambda rows, q: dp, [dp])
+    assert "entering XYZ" in out and "💰 ASTER FUNDING PAYS YOU" in out
 
 
 def test_exit_timing_after_funding_flips(monkeypatch):

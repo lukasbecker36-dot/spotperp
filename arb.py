@@ -56,6 +56,52 @@ class Executor:
         self.conn, self.v, self.n = conn, v, notifier
         self.tasks: dict[int, asyncio.Task] = {}
         self.cancel_req: set[int] = set()
+        self.hold_until: dict[int, float] = {}          # fast-market hold confirmed with /yes (monotonic)
+        self._mids: dict[int, list[tuple[float, float]]] = {}
+        self._prompted: dict[int, float] = {}
+
+    # ── fast market (advisory) ──
+    def hold(self, pid: int) -> None:
+        self.hold_until[pid] = time.monotonic() + config.FAST_HOLD_MAX_SECONDS
+
+    async def _fast_check(self, p, resting: bool) -> bool:
+        """Track HL's mid for a working run; alert (once per cooldown) when it moves more than FAST_MARKET_BPS
+        within FAST_MARKET_SECONDS while a maker order rests, offering /yes to hold. Returns True while a
+        confirmed hold is on (the caller pulls / doesn't place); releases it once HL has calmed."""
+        pid = p["id"]
+        hb = await self.v.book(p, "hl")
+        now = time.monotonic()
+        if hb and hb.bid and hb.ask:
+            h = self._mids.setdefault(pid, [])
+            h.append((now, (hb.bid + hb.ask) / 2))
+            h[:] = [x for x in h if now - x[0] <= config.FAST_MARKET_SECONDS]
+        mids = [m for _, m in self._mids.get(pid, [])]
+        move = (max(mids) / min(mids) - 1) * 1e4 if len(mids) > 1 and min(mids) > 0 else 0.0
+        held = now < self.hold_until.get(pid, 0)
+        if held:
+            started = self.hold_until[pid] - config.FAST_HOLD_MAX_SECONDS
+            if move < config.FAST_MARKET_BPS / 2 and now - started >= config.FAST_MARKET_SECONDS:
+                self.hold_until.pop(pid, None)
+                await self.say(f"▶️ arb #{pid} {p['key']}: HL has calmed ({move:.0f}bp over "
+                               f"{config.FAST_MARKET_SECONDS:g}s): resuming the maker orders")
+                return False
+            return True
+        if pid in self.hold_until:                       # expired at the max
+            self.hold_until.pop(pid, None)
+            await self.say(f"▶️ arb #{pid} {p['key']}: fast-market hold ended after "
+                           f"{config.FAST_HOLD_MAX_SECONDS / 60:g} min: resuming")
+        if (resting and move >= config.FAST_MARKET_BPS
+                and now - self._prompted.get(pid, -1e9) >= config.FAST_PROMPT_COOLDOWN_SECONDS):
+            self._prompted[pid] = now
+            prompts = store.kv_get(self.conn, "fast-prompts", {}) or {}
+            prompts[str(pid)] = store.now_ms()
+            store.kv_set(self.conn, "fast-prompts", prompts)
+            await self.say(f"⚡ arb #{pid} {p['key']}: FAST MARKET — HL moved {move:.0f}bp in the last "
+                           f"{config.FAST_MARKET_SECONDS:g}s. A resting maker order now mostly fills when it is "
+                           f"being picked off. Reply /yes within {config.FAST_CONFIRM_SECONDS:g}s to pull it and "
+                           f"hold until HL calms (max {config.FAST_HOLD_MAX_SECONDS / 60:g} min); otherwise it "
+                           f"carries on.")
+        return False
 
     # ── task plumbing ──
     def busy(self, pid: int) -> bool:
@@ -217,7 +263,9 @@ class Executor:
                     f"(floor {floor:+.1f}) · this run {run['q']:g} @ {run_edge:+.1f}bp · "
                     f"{remaining:g} to go")
             naked = am.floor_qty(unhedged - hedged, step)
-            unhedged = 0.0
+            # A sub-step remainder (a partial maker fill finer than the other venue's step: UMA #12 HL +238.2
+            # hedged 238) is carried into the next clip, not dropped; what's left at the end is cleaned up.
+            unhedged = max(0.0, round(unhedged - hedged - naked, 12))
             if naked >= step:
                 if hedged <= 0 and not aborted:
                     aborted, why = True, "the basis moved past the floor at hedge time"
@@ -257,7 +305,8 @@ class Executor:
                 ref = tb.touch(t_side)
                 a_px, h_px = (px, ref) if m == "aster" else (ref, px)
                 edge_now = am.edge_bps(a_px, h_px, d, "enter")
-                edge_ok = edge_now >= floor + config.ENTRY_KEEP_BUFFER_BPS
+                held = await self._fast_check(p, order is not None)
+                edge_ok = edge_now >= floor + config.ENTRY_KEEP_BUFFER_BPS and not held
                 depth = tb.depth_within(t_side, am.hedge_cap(m, px, d, "enter", floor))
                 size = am.floor_qty(min(remaining, config.ENTRY_MAX_CLIP_USD / px, depth), step)
                 size_ok = size >= step and size * px >= min_usd
@@ -287,7 +336,7 @@ class Executor:
                         # The edge of the order AS IT RESTS (its price, not the touch it would rejoin at)
                         # against the other venue's touch now: under floor + buffer → pull it immediately.
                         oa, oh = (order_px, ref) if m == "aster" else (ref, order_px)
-                        stale = am.edge_bps(oa, oh, d, "enter") < floor + config.ENTRY_KEEP_BUFFER_BPS
+                        stale = am.edge_bps(oa, oh, d, "enter") < floor + config.ENTRY_KEEP_BUFFER_BPS or held
                         if stale or ((px != order_px or not edge_ok or abs(min(size, remaining) - open_qty) >= step)
                                      and time.monotonic() - last_reprice >= config.REPRICE_MIN_SECONDS):
                             absorb(await mt.cancel(m_sym, order.order_id))
@@ -296,6 +345,11 @@ class Executor:
                 await asyncio.sleep(config.ENTRY_RESTING_POLL_SECONDS if order is not None else config.POLL_SECONDS)
         except asyncio.CancelledError:
             raise                                       # shutdown: recovery cancels resting orders on restart
+        if unhedged > 1e-9:                             # dust under the step: close it on the maker venue
+            got, _ = await self._close_leg_px(p, m, unhedged, config.UNWIND_SLIP_BPS, phase="unwind")
+            if got + 1e-9 < unhedged:
+                await self.say(f"⚠️ arb #{pid} {p['key']}: {unhedged - got:g} left over on {m} (under the "
+                               f"{step:g} step) couldn't be closed — /recon, close it by hand")
         self._record_run(p, run, why)
         await self._finish_entry(pid, why, start_fill, run)
 
@@ -481,7 +535,8 @@ class Executor:
     async def _close_leg(self, p, venue: str, qty: float, slip: float | None = None) -> float:
         return (await self._close_leg_px(p, venue, qty, slip))[0]
 
-    async def _close_leg_px(self, p, venue: str, qty: float, slip: float | None = None) -> tuple[float, float]:
+    async def _close_leg_px(self, p, venue: str, qty: float, slip: float | None = None,
+                            phase: str = "exit") -> tuple[float, float]:
         """Taker reduce-only close of `qty` on one leg: (qty filled, avg price)."""
         lg = store.legs(self.conn, p["id"])[venue]
         side = "SELL" if lg.qty > 0 else "BUY"
@@ -497,7 +552,7 @@ class Executor:
         except TradeError as e:
             log.warning("close %s %s: %s", venue, p["key"], e)
             return 0.0, 0.0
-        self._fill(p, venue, "exit", side, st.filled, st.avg_price or cap, False, st.order_id)
+        self._fill(p, venue, phase, side, st.filled, st.avg_price or cap, False, st.order_id)
         return st.filled, st.avg_price or cap
 
     async def _exit_clip_say(self, p, qty: float, a_px: float, h_px: float, how: str, extra: str = "") -> None:
@@ -529,6 +584,9 @@ class Executor:
         unhedged, fails = 0.0, 0
         maker_px = 0.0
         paused_until = 0.0                                  # after a clip lands well under the target
+        bad_clips, stop_why = 0, ""
+        order_quote = 0.0
+        xr = {"q": 0.0, "a_val": 0.0, "h_val": 0.0, "quoted_val": 0.0, "maker_q": 0.0, "started": time.time()}
         why = ""
 
         def absorb(st: OrderState) -> None:
@@ -541,10 +599,12 @@ class Executor:
             remaining = max(0.0, round(remaining - delta, 12))
             maker_px = (maker_px * unhedged + px * delta) / (unhedged + delta)
             unhedged = round(unhedged + delta, 12)
+            xr["quoted_val"] += delta * order_quote
+            xr["maker_q"] += delta
             self._fill(p, m, "exit", m_side, delta, px, True, st.order_id)
 
         async def hedge(force: bool = False) -> None:
-            nonlocal unhedged, fails, paused_until
+            nonlocal unhedged, fails, paused_until, bad_clips, stop_why
             if unhedged < step:
                 return
             tb = await self.v.book(p, t)
@@ -560,12 +620,23 @@ class Executor:
                 tgt = f" (target {target:+.1f})" if target is not None else ""
                 pause = ""
                 clip_edge = am.edge_bps(a_px, h_px, d, "exit")
+                xr["q"] += got
+                xr["a_val"] += got * a_px
+                xr["h_val"] += got * h_px
                 # A clip well under the target means the market is running through the exit (INIT #8
-                # 11:25-11:28: 8 clips, -28 to +11bp, as INIT fell 2%): stop chasing for a while.
+                # 11:25-11:28: 8 clips, -28 to +11bp, as INIT fell 2%): stop chasing for a while — and after
+                # EXIT_MAX_BAD_CLIPS of them, stop (UMA #12: 8 bad clips through the pauses).
                 if target is not None and clip_edge < target - config.EXIT_BAD_CLIP_BPS:
-                    paused_until = time.monotonic() + config.EXIT_PAUSE_SECONDS
-                    pause = (f" · ⏸ {target - clip_edge:.1f}bp under the target: pausing "
-                             f"{config.EXIT_PAUSE_SECONDS:g}s before resting again")
+                    bad_clips += 1
+                    if bad_clips >= config.EXIT_MAX_BAD_CLIPS:
+                        stop_why = (f"stopped: {bad_clips} clips landed more than {config.EXIT_BAD_CLIP_BPS:g}bp "
+                                    f"under the {target:+g} target — the market is running through it")
+                        pause = f" · ⛔ {target - clip_edge:.1f}bp under the target: {stop_why}"
+                    else:
+                        paused_until = time.monotonic() + config.EXIT_PAUSE_SECONDS
+                        pause = (f" · ⏸ {target - clip_edge:.1f}bp under the target: pausing "
+                                 f"{config.EXIT_PAUSE_SECONDS:g}s before resting again (exit stops after "
+                                 f"{config.EXIT_MAX_BAD_CLIPS} such clips)")
                 await self._exit_clip_say(p, got, a_px, h_px, f"{m} maker{tgt}",
                                           f" · {remaining + max(unhedged, 0.0):g} to go{pause}")
             if unhedged >= step:
@@ -577,7 +648,7 @@ class Executor:
                 fails = 0
 
         while True:
-            if pid in self.cancel_req or time.monotonic() > deadline or remaining < step:
+            if pid in self.cancel_req or time.monotonic() > deadline or remaining < step or stop_why:
                 if order is not None:
                     absorb(await mt.cancel(m_sym, order.order_id))
                     order = None
@@ -585,7 +656,8 @@ class Executor:
                     await hedge(force=True)
                     if unhedged >= step:
                         await asyncio.sleep(2)
-                why = "cancelled" if pid in self.cancel_req else "done" if remaining < step else "timed out"
+                why = (stop_why or ("cancelled" if pid in self.cancel_req else "done" if remaining < step
+                                    else "timed out"))
                 break
             mb, tb = await self.v.book(p, m), await self.v.book(p, t)
             if not mb or not tb or not mb.bid or not tb.bid:
@@ -598,7 +670,7 @@ class Executor:
             # 08:13: HL bid hit as Aster's bid fell 11bp; it closed at -11.1 against a 0 target).
             keep_at = None if target is None else target + config.ENTRY_KEEP_BUFFER_BPS
             edge_ok = keep_at is None or am.edge_bps(a_px, h_px, d, "exit") >= keep_at
-            paused = time.monotonic() < paused_until
+            paused = time.monotonic() < paused_until or await self._fast_check(p, order is not None)
             size = am.floor_qty(min(remaining, config.ENTRY_MAX_CLIP_USD / px), step)
             if size * px < min_usd:                         # last bit under the venue minimum: take it
                 size = am.floor_qty(remaining, step)
@@ -607,6 +679,7 @@ class Executor:
                     try:
                         order = await mt.maker(m_sym, m_side, size, px, reduce_only=True)
                         order_px, order_qty, seen = px, size, 0.0
+                        order_quote = am.edge_bps(a_px, h_px, d, "exit")
                         last_reprice = time.monotonic()
                         if order.filled:
                             absorb(order)
@@ -633,13 +706,40 @@ class Executor:
                         order = None
             await hedge()
             await asyncio.sleep(config.ENTRY_RESTING_POLL_SECONDS if order is not None else config.POLL_SECONDS)
+        self._record_exit_run(p, xr, target, bad_clips, why)
         await self._finish_exit(pid, f"passive exit {why}")
+
+    def _record_exit_run(self, p, xr: dict, target: float | None, bad_clips: int, why: str) -> None:
+        """One row per passive exit for /entrystats' exit table: the edge the resting order showed vs what the
+        hedged clips achieved, by maker venue (UMA #12: Aster-maker quoted ~+60, achieved -50)."""
+        if xr["q"] <= 0:
+            return
+        a, h = xr["a_val"] / xr["q"], xr["h_val"] / xr["q"]
+        self.conn.execute(
+            "INSERT INTO exit_runs (position_id, key, maker, direction, target_bps, quoted_bps, achieved_bps, qty,"
+            " usd, bad_clips, seconds, reason, ts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (p["id"], p["key"], p["maker"], p["direction"], target,
+             xr["quoted_val"] / xr["maker_q"] if xr["maker_q"] else None, am.edge_bps(a, h, p["direction"], "exit"),
+             xr["q"], xr["q"] * a, bad_clips, time.time() - xr["started"], why, store.now_ms()))
 
     async def _finish_exit(self, pid: int, why: str) -> None:
         p = store.get(self.conn, pid)
         lg = store.legs(self.conn, pid)
         a, h = lg["aster"], lg["hl"]
         step = self.v.step(p)
+        if abs(a.qty) < step and abs(h.qty) < step and (abs(a.qty) > 1e-9 or abs(h.qty) > 1e-9):
+            # Dust under the common step (UMA #12 left HL +0.2): close it so nothing stays on the venue.
+            left = []
+            for venue, L in (("aster", a), ("hl", h)):
+                if abs(L.qty) > 1e-9:
+                    got, _ = await self._close_leg_px(p, venue, abs(L.qty), config.UNWIND_SLIP_BPS)
+                    if got + 1e-9 < abs(L.qty):
+                        left.append(f"{venue} {L.qty:+g}")
+            if left:
+                await self.say(f"⚠️ arb #{pid} {p['key']}: dust left after the exit ({', '.join(left)}): the venue "
+                               f"refused a close that small — /recon, close it by hand")
+            lg = store.legs(self.conn, pid)
+            a, h = lg["aster"], lg["hl"]
         if abs(a.qty) < step and abs(h.qty) < step:
             funding = await self.funding_since(p)
             realized = a.realized + h.realized - a.fees - h.fees + funding

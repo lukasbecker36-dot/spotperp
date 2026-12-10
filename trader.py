@@ -172,6 +172,12 @@ class Trader:
             return "adding"
         if cmd == "cancel":
             return "cancelling" if p and self.ex.request_cancel(p["id"]) else "nothing working"
+        if cmd == "hold":                               # /yes to a fast-market prompt
+            if p is None or not self.ex.busy(p["id"]):
+                return f"#{a['pid']}: nothing working to hold"
+            self.ex.hold(p["id"])
+            return (f"#{p['id']} {p['key']}: holding — maker order pulled, resumes once HL calms (max "
+                    f"{config.FAST_HOLD_MAX_SECONDS / 60:g} min)")
         if cmd == "exit":
             if self.ex.busy(p["id"]):
                 return "busy: /cancel the working entry/exit first"
@@ -293,7 +299,27 @@ class Trader:
         start = since.setdefault(key, now)
         return now - start >= hold_s
 
+    async def _run_scheduled_entries(self) -> None:
+        """Start an /enter ... at=... (entry or add) once its time has come."""
+        now = store.now_ms()
+        for k, s in store.kv_prefix(self.conn, "sched-enter-").items():
+            if not s or now < s["at"]:
+                continue
+            store.kv_set(self.conn, k, None)
+            try:
+                res = await self.run_command(s["cmd"], s["args"])
+            except Exception as e:                       # keep the guard going whatever the command does
+                log.exception("scheduled %s failed", s["cmd"])
+                res = f"failed: {e!r}"
+            key = k.split("sched-enter-", 1)[1]
+            await self.n.alert(f"⏰ {key}: scheduled {'add' if s['cmd'] == 'add' else 'entry'} of "
+                               f"${s['args']['notional']:,.0f} a leg started ({res}). /orders to follow it.")
+
     async def guard_once(self, startup: bool = False) -> None:
+        try:
+            await self._run_scheduled_entries()
+        except Exception:
+            log.exception("scheduled entries failed")
         try:
             ap, hp = await self._venue_positions()
         except TradeError as e:

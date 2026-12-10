@@ -60,6 +60,7 @@ BOT_COMMANDS = [
     {"command": "orders", "description": "Positions, exit target vs exit edge now + 24h range"},
     {"command": "fills", "description": "One position's fills, legs and P&L: [ID|SYMBOL]"},
     {"command": "assetmode", "description": "Aster sub-account asset mode: [single|multi]"},
+    {"command": "yes", "description": "Confirm a fast-market hold (within 30s of the prompt)"},
     {"command": "scores", "description": "Score history: alerts/day per /alert score level"},
     {"command": "equity", "description": "Account value of both sub-accounts, daily change + chart"},
     {"command": "pnl", "description": "Realised P&L: today, 7d, all time"},
@@ -220,6 +221,8 @@ class ControlBot:
             rows = (snap or {}).get("rows") or []
             fn = {"enter": tc.cmd_enter, "exit": tc.cmd_exit, "adopt": tc.cmd_adopt}[command]
             return await fn(self._tconn(), args, find_row, rows)
+        if command == "yes":
+            return await self._cmd_yes()
         if command == "assetmode":
             return await tc.cmd_assetmode(self._tconn(), args)
         if command in ("cancel", "stops", "auto"):
@@ -491,6 +494,19 @@ class ControlBot:
         if getattr(self, "_trade_conn", None) is None:
             self._trade_conn = store.connect()
         return self._trade_conn
+
+    async def _cmd_yes(self) -> str:
+        """Confirm the latest fast-market prompt(s) from the trader, within FAST_CONFIRM_SECONDS."""
+        conn = self._tconn()
+        prompts = store.kv_get(conn, "fast-prompts", {}) or {}
+        now = store.now_ms()
+        live = [int(pid) for pid, ts in prompts.items() if now - ts <= config.FAST_CONFIRM_SECONDS * 1000]
+        store.kv_set(conn, "fast-prompts", {})
+        if not live:
+            return (f"nothing to confirm: fast-market prompts expire after {config.FAST_CONFIRM_SECONDS:g}s "
+                    "(the run carried on)")
+        out = [await tc._queue_and_wait(conn, "hold", pid=pid) for pid in live]
+        return "\n".join(out)
 
     # ── account value / reconciliation ──
 

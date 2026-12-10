@@ -27,6 +27,8 @@ TRADE_HELP = """— trading (live, the two arb sub-accounts) —
 /stops — every position's stops (trigger, size, liq, last verified) · /stops ID|SYMBOL on|off — protective stops {stop:g}% short of liquidation on both legs (on by default), kept right by the trader: re-armed on adds/reduces and margin top-ups, re-placed if gone from the venue
 /auto ID|SYMBOL [off] — one-shot passive exit when the exit-opportunity alert fires
 /orders — managed positions and working entries/exits · /trades [n] — closed arbs · /fills [ID|SYMBOL] — one position's fills · /entrystats [days] — quoted vs achieved entry edge by maker venue
+/yes — within 30s of a ⚡ FAST MARKET prompt: pull the working maker order and hold until HL calms (advisory: no reply = it carries on)
+/enter ... at=after — start just after Aster's next settlement (an entry is NOT started within 60m of a settlement that charges its direction unless at= or force) · /cancel SYMBOL drops a scheduled entry
 /pnl — realised P&L (today, 7d, all time) · /recompute ID|SYMBOL — re-derive the entry edge from the fills · /remove ID|SYMBOL YES — stop tracking a position closed by hand
 /assetmode [single|multi] — the Aster sub-account's asset mode (no arg: show it). Isolated entries need single
 /flatten YES — close everything now (taker)"""
@@ -74,9 +76,40 @@ def _pair_args(row: dict) -> dict:
     return {"key": row["key"], "aster_symbol": row["aster_symbol"], "hl_coin": row["key"], "kind": row["kind"]}
 
 
+SCHED_ENTER_KEY = "sched-enter-{}"
+
+
+async def _gated(conn, cmd: str, a: dict, row: dict, direction: int, kv: dict, force: bool) -> tuple[str | None, str | None]:
+    """Queue an entry/add — unless Aster's next settlement CHARGES this direction within
+    ASTER_FUNDING_SOON_MINUTES (UMA #12 entered 9 minutes before one), or at= schedules it.
+    Returns (queued result, None) or (None, the reply to send instead)."""
+    s = fa.aster_settlement(row, direction)
+    if "at" in kv:
+        if kv["at"].lower() == "after":
+            if not row.get("next_aster_ms"):
+                return None, "no Aster settlement time for this pair yet"
+            at = int(row["next_aster_ms"]) + 120_000
+        else:
+            try:
+                at = resolve_at(kv["at"], row, direction)
+            except ValueError as e:
+                return None, f"at=: {e} (after | HH:MM UTC | +90m)"
+        store.kv_set(conn, SCHED_ENTER_KEY.format(row["key"]), {"cmd": cmd, "args": a, "at": at,
+                                                                  "made": store.now_ms()})
+        return None, (f"{row['key']}: {'add' if cmd == 'add' else 'entry'} of ${a['notional']:,.0f} a leg "
+                      f"({_dir(direction)}) scheduled for {_when(at)}. The trader starts it then and alerts you; "
+                      f"/orders shows it, /cancel {row['key']} drops it.")
+    if s and s["soon"] and s["bp"] < 0 and not force:
+        after = time.strftime("%H:%M UTC", time.gmtime((int(row["next_aster_ms"]) + 120_000) / 1000))
+        return None, (f"NOT started: {fa.settlement_line(s)}.\n"
+                      f"Re-send with at=after to start at {after}, just after it — or add force to enter anyway.")
+    return await _queue_and_wait(conn, cmd, **a), None
+
+
 async def cmd_enter(conn, args: list[str], find_row, rows) -> str:
     pos, kv = _kv_args(args)
-    usage = "usage: /enter SYMBOL NOTIONAL [min_edge_bp] [maker=hl|aster] [lev=N] [mins=N] [long|short]"
+    usage = ("usage: /enter SYMBOL NOTIONAL [min_edge_bp] [maker=hl|aster] [lev=N] [mins=N] [long|short] "
+             "[at=after|HH:MM|+90m] [force]")
     if len(pos) < 2:
         return usage
     row = find_row(rows, pos[0])
@@ -118,8 +151,11 @@ async def cmd_enter(conn, args: list[str], find_row, rows) -> str:
         if lev is not None:
             return (f"lev= can't change on an add: #{held['id']} keeps its margin mode and leverage (venues "
                     f"refuse a switch with a position open). Send it without lev=")
-        res = await _queue_and_wait(conn, "add", pid=held["id"], notional=notional, min_edge=min_edge,
-                                    maker=add_maker, leverage=lev, minutes=mins)
+        res, reply = await _gated(conn, "add", {"pid": held["id"], "notional": notional, "min_edge": min_edge,
+                                                "maker": add_maker, "leverage": lev, "minutes": mins},
+                                  row, held["direction"], kv, "force" in words)
+        if reply:
+            return reply
         return (f"#{held['id']} {row['key']}: {res} — adding ${notional:,.0f} a leg to ~${cur:,.0f}, "
                 f"{_dir(held['direction'])}, maker on {add_maker.upper()}, edge floor {floor:+g}bp. "
                 f"Fills arrive as alerts; /cancel {held['id']} stops the add (what's held stays).") + (
@@ -128,7 +164,9 @@ async def cmd_enter(conn, args: list[str], find_row, rows) -> str:
         return f"${notional:,.0f} is over the per-entry cap ${config.MAX_POSITION_USD:,.0f} (MAX_POSITION_USD)"
     a = dict(_pair_args(row), direction=direction, maker=maker, notional=notional, min_edge=min_edge,
              leverage=lev, minutes=mins)
-    res = await _queue_and_wait(conn, "enter", **a)
+    res, gate = await _gated(conn, "enter", a, row, direction, kv, "force" in words)
+    if gate:
+        return gate
     reply = (f"{res}: entering {row['key']} {_dir(direction)}, ${notional:,.0f} a leg, maker on {maker.upper()}, "
             f"edge floor {floor:+g}bp. Fills and the result arrive as alerts; /cancel to stop.")
     warn = fa.settlement_line(fa.aster_settlement(row, direction))
@@ -262,6 +300,14 @@ async def cmd_simple(conn, cmd: str, args: list[str]) -> str:
         return stops_overview(conn)
     if not args:
         return f"usage: /{cmd} ID|SYMBOL" + (" on|off" if cmd == "stops" else " [off]" if cmd == "auto" else "")
+    if cmd == "cancel":                                  # a scheduled entry/add for that symbol goes too
+        dropped = [k for k in store.kv_prefix(conn, "sched-enter-")
+                   if k.split("sched-enter-", 1)[1].upper() in (args[0].upper(), args[0].upper().removesuffix("USDT"))
+                   and store.kv_get(conn, k)]
+        for k in dropped:
+            store.kv_set(conn, k, None)
+        if dropped and store.find(conn, args[0]) is None:
+            return f"scheduled entry for {args[0].upper()} dropped"
     p = store.find(conn, args[0])
     if p is None:
         return f"no managed position {args[0]} (/orders)"
@@ -413,7 +459,13 @@ def cmd_orders(conn, rows: list[dict] | None = None, bstats_all: dict | None = N
                or p["exit_mode"] or p["id"] in busy or scheduled_exit(conn, p["id"])]
     idle = [p for p in rows if p not in working]
     out = [head]
-    if not working:
+    for k, s in sorted(store.kv_prefix(conn, "sched-enter-").items()):
+        if s:
+            a = s["args"]
+            out.append(f"⏰ scheduled {'add to #' + str(a['pid']) if s['cmd'] == 'add' else 'entry'} "
+                       f"{k.split('sched-enter-', 1)[1]} ${a['notional']:,.0f} a leg at {_when(s['at'])}"
+                       + (f" ({_dir(a['direction'])}, maker {a['maker']})" if s["cmd"] == "enter" else ""))
+    if not working and len(out) == 1:
         out.append("no entry or exit orders working")
     for p in working:
         lg = store.legs(conn, p["id"])
@@ -523,7 +575,7 @@ def cmd_entrystats(conn, args: list[str]) -> str:
     days = float(args[0]) if args and _isnum(args[0]) else 30.0
     since = store.now_ms() - int(days * 86_400_000)
     rows = conn.execute("SELECT * FROM entry_runs WHERE ts >= ? ORDER BY id", (since,)).fetchall()
-    if not rows:
+    if not rows and not conn.execute("SELECT 1 FROM exit_runs WHERE ts >= ? LIMIT 1", (since,)).fetchone():
         return (f"no entry runs recorded in the last {days:g} days (recording started with this version: "
                 "every /enter and add from now on is counted)")
     out = [f"entry runs by maker venue, last {days:g}d — bp, + = in your favour; weighted by $ hedged",
@@ -546,6 +598,22 @@ def cmd_entrystats(conn, args: list[str]) -> str:
     out.append("quoted = the edge the resting order showed when placed, over what filled · achvd = the hedged "
                "pairs' edge · unwind = buy-back cost of clips that couldn't be hedged, in bp of $ hedged · "
                "net = achvd + unwind: what the route really delivered · time = median minutes per run.")
+    xs = conn.execute("SELECT * FROM exit_runs WHERE ts >= ? ORDER BY id", (since,)).fetchall()
+    if xs:
+        out += ["", "passive exits by maker venue — quoted = the resting order's edge when placed, achvd = the "
+                    "hedged clips' exit edge",
+                f"{'maker':<6}{'runs':>5}{'closed':>9}{'quoted':>8}{'achvd':>7}{'bad':>5}{'time':>7}"]
+        for maker in ("hl", "aster"):
+            rs = [r for r in xs if r["maker"] == maker]
+            if not rs:
+                continue
+            usd = sum(r["usd"] for r in rs)
+            qw = [(r["quoted_bps"], r["usd"]) for r in rs if r["quoted_bps"] is not None]
+            quoted = sum(x * w for x, w in qw) / sum(w for _, w in qw) if qw else None
+            achieved = sum(r["achieved_bps"] * r["usd"] for r in rs) / usd if usd else None
+            secs = sorted(r["seconds"] for r in rs)
+            out.append(f"{maker.upper():<6}{len(rs):>5}{'$' + format(usd, ',.0f'):>9}{_b(quoted):>8}"
+                       f"{_b(achieved):>7}{sum(r['bad_clips'] for r in rs):>5}{secs[len(secs) // 2] / 60:>6.1f}m")
     out.append("")
     out.append("last runs:")
     for r in rows[-8:]:

@@ -694,3 +694,70 @@ async def test_trader_sends_the_funding_exit_window_once_per_settlement(tmp_path
     win = [a for a in alerts if "EXIT WINDOW OPEN" in a]
     assert len(win) == 1 and f"arb #{pid} XYZ" in win[0] and f"/exit {pid} passive TARGET" in win[0]
     assert "Exit edge now: maker" in win[0]
+
+
+async def test_exit_stops_after_repeated_bad_clips_and_records_the_run(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn, notional=400.0)                     # 4 clips of 0.99
+    await ex.run_entry(pid)
+    monkeypatch.setattr(config, "EXIT_PAUSE_SECONDS", 0.0)
+    monkeypatch.setattr(config, "EXIT_MAX_BAD_CLIPS", 2)
+    real_query, real_taker = h.query, a.taker
+
+    async def query(sym, oid):                           # every HL fill comes as Aster's bid drops 20bp
+        books.set("aster", "XYZUSDT", 99.78, 99.80)
+        return await real_query(sym, oid)
+
+    async def taker(sym, side, qty, cap, reduce_only=False):
+        st = await real_taker(sym, side, qty, cap, reduce_only)
+        books.set("aster", "XYZUSDT", 99.98, 100.0)
+        return st
+    h.query, a.taker = query, taker
+    await ex.run_exit_passive(pid, -3.0, None)
+    clips = [m for m in note.msgs if "exit clip" in m]
+    assert len(clips) == 2 and "⏸" in clips[0] and "⛔" in clips[1] and "stopped: 2 clips" in clips[1]
+    p = store.get(conn, pid)
+    assert p["state"] == store.OPEN and "stopped: 2 clips" in note.msgs[-1]   # the rest stays open
+    r = conn.execute("SELECT * FROM exit_runs WHERE position_id=?", (pid,)).fetchone()
+    assert r["maker"] == "hl" and r["bad_clips"] == 2 and r["quoted_bps"] == pytest.approx(-2.0, abs=0.1)
+    assert r["achieved_bps"] == pytest.approx(-22.0, abs=0.5)
+    import trade_cmds as tc
+    out = tc.cmd_entrystats(conn, [])
+    assert "passive exits by maker venue" in out and out.split("passive exits")[1].count("HL") >= 1
+
+
+async def test_fast_market_prompt_hold_and_resume(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    monkeypatch.setattr(config, "FAST_MARKET_BPS", 30)
+    monkeypatch.setattr(config, "FAST_MARKET_SECONDS", 1000)
+    pid = _new(conn)
+    p = store.get(conn, pid)
+    assert await ex._fast_check(p, True) is False
+    books.set("hl", "XYZ", 100.5, 100.52)                # HL +50bp
+    assert await ex._fast_check(p, True) is False        # advisory: carries on
+    assert any("FAST MARKET" in m and "/yes within 30s" in m for m in note.msgs)
+    assert str(pid) in store.kv_get(conn, "fast-prompts")
+    n = len(note.msgs)
+    await ex._fast_check(p, True)
+    assert len(note.msgs) == n                           # one prompt per cooldown
+    ex.hold(pid)
+    assert await ex._fast_check(p, True) is True         # held: the caller pulls / doesn't place
+    monkeypatch.setattr(config, "FAST_MARKET_SECONDS", 0.0)
+    ex._mids[pid] = []
+    assert await ex._fast_check(p, True) is False and "resuming" in note.msgs[-1]
+
+
+async def test_entry_carries_a_sub_step_partial_fill_and_cleans_dust(env, monkeypatch):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn, notional=100.0)                     # one clip of 0.99 (step 0.01)
+    h.fill_per_query = 0.995                             # HL maker fills 0.98505: 0.00505 under the step
+    real = h.taker
+
+    async def exact(sym, side, qty, cap, reduce_only=False):   # HL's own (finer) step: no 2dp rounding
+        st = await real(sym, side, qty, cap, reduce_only)
+        return OrderState(st.order_id, st.status, qty if st.filled else 0.0, st.avg_price)
+    h.taker = exact
+    await ex.run_entry(pid)
+    lg = store.legs(conn, pid)
+    assert lg["aster"].qty == pytest.approx(-lg["hl"].qty)                  # legs match: no dust left on HL
+    assert any(f["phase"] == "unwind" for f in conn.execute("SELECT phase FROM fills WHERE position_id=?", (pid,)))

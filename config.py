@@ -88,6 +88,17 @@ ENTRY_KEEP_BUFFER_BPS = _f("ENTRY_KEEP_BUFFER_BPS", 2.0)
 # EXIT_PAUSE_SECONDS (any resting order pulled): the market is running through it — don't chase.
 EXIT_BAD_CLIP_BPS = _f("EXIT_BAD_CLIP_BPS", 5)
 EXIT_PAUSE_SECONDS = _f("EXIT_PAUSE_SECONDS", 60)
+# ...and after EXIT_MAX_BAD_CLIPS such clips the exit STOPS (the rest stays open; alert): UMA #12 paused and
+# resumed 8 times, each clip -31 to -68bp against a +10 target, as UMA fell 15%.
+EXIT_MAX_BAD_CLIPS = int(_f("EXIT_MAX_BAD_CLIPS", 2))
+# Fast market (advisory): HL's mid moving more than FAST_MARKET_BPS within FAST_MARKET_SECONDS while a maker
+# entry/exit is working sends an alert; /yes within FAST_CONFIRM_SECONDS pulls the order and holds the run
+# until HL calms (half the threshold over the window) or FAST_HOLD_MAX_SECONDS. No /yes: it carries on.
+FAST_MARKET_BPS = _f("FAST_MARKET_BPS", 30)
+FAST_MARKET_SECONDS = _f("FAST_MARKET_SECONDS", 60)
+FAST_CONFIRM_SECONDS = _f("FAST_CONFIRM_SECONDS", 30)
+FAST_HOLD_MAX_SECONDS = _f("FAST_HOLD_MAX_SECONDS", 600)
+FAST_PROMPT_COOLDOWN_SECONDS = _f("FAST_PROMPT_COOLDOWN_SECONDS", 600)
 # Loop interval while an entry (or passive exit) order rests: spot fills and edge collapses fast. HL order state comes from
 # the websocket (REST cross-check at most every 20s); Aster queries are weight 1.
 ENTRY_RESTING_POLL_SECONDS = _f("ENTRY_RESTING_POLL_SECONDS", 0.25)

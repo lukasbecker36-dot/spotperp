@@ -146,3 +146,46 @@ def test_equity_marks_and_format(tmp_path):
     assert "account value $1,012.00" in out and "+10.00" in out and "-5.00" in out
     assert "since " in out and "+12.00" in out and "deposited" in out
     assert "PARTIAL" in equity.format_equity(equity.Equity(errors=["HL: x"]), [], [], 5)
+
+
+async def test_yes_confirms_only_a_fresh_fast_market_prompt(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "TRADE_DB_FILE", tmp_path / "t.db")
+    monkeypatch.setattr(config, "FAST_CONFIRM_SECONDS", 30)
+    queued = []
+
+    async def q(conn, cmd, wait_s=6.0, **a):
+        queued.append((cmd, a))
+        return f"#{a['pid']} holding"
+    monkeypatch.setattr(tc, "_queue_and_wait", q)
+    bot = control_bot.ControlBot.__new__(control_bot.ControlBot)
+    conn = bot._tconn()
+    store.kv_set(conn, "fast-prompts", {"7": store.now_ms() - 5_000, "8": store.now_ms() - 60_000})
+    out = await bot._cmd_yes()
+    assert queued == [("hold", {"pid": 7})] and "#7 holding" in out
+    assert "nothing to confirm" in await bot._cmd_yes()                   # used up
+
+
+async def test_trader_starts_a_due_scheduled_entry(tmp_path):
+    import trader as trmod
+    conn = store.connect(tmp_path / "t.db")
+    ran, alerts = [], []
+
+    class N:
+        async def alert(self, m):
+            alerts.append(m)
+    t = trmod.Trader.__new__(trmod.Trader)
+    t.conn, t.n = conn, N()
+
+    async def run_command(cmd, a):
+        ran.append((cmd, a))
+        return "#5"
+    t.run_command = run_command
+    store.kv_set(conn, "sched-enter-UMA", {"cmd": "enter", "args": {"notional": 500.0, "key": "UMA"},
+                                           "at": store.now_ms() + 60_000})
+    await t._run_scheduled_entries()
+    assert not ran
+    store.kv_set(conn, "sched-enter-UMA", {"cmd": "enter", "args": {"notional": 500.0, "key": "UMA"},
+                                           "at": store.now_ms() - 1})
+    await t._run_scheduled_entries()
+    assert ran == [("enter", {"notional": 500.0, "key": "UMA"})] and "scheduled entry of $500 a leg started (#5)" in alerts[0]
+    assert store.kv_get(conn, "sched-enter-UMA") is None

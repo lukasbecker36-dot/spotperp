@@ -40,6 +40,12 @@ CREATE TABLE IF NOT EXISTS commands (
 );
 CREATE TABLE IF NOT EXISTS journal (ts INTEGER NOT NULL, level TEXT NOT NULL, msg TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS exit_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, position_id INTEGER NOT NULL, key TEXT NOT NULL,
+    maker TEXT NOT NULL, direction INTEGER NOT NULL, target_bps REAL, quoted_bps REAL, achieved_bps REAL,
+    qty REAL NOT NULL, usd REAL NOT NULL, bad_clips INTEGER NOT NULL, seconds REAL NOT NULL, reason TEXT,
+    ts INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS entry_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, position_id INTEGER NOT NULL, key TEXT NOT NULL,
     maker TEXT NOT NULL, direction INTEGER NOT NULL, floor_bps REAL, quoted_bps REAL, achieved_bps REAL,
@@ -182,6 +188,10 @@ def finish_command(conn, cmd_id: int, result: str, status: str = "done") -> None
 def kv_get(conn, k: str, default=None):
     r = conn.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
     return json.loads(r["v"]) if r else default
+
+
+def kv_prefix(conn, prefix: str) -> dict:
+    return {r["k"]: json.loads(r["v"]) for r in conn.execute("SELECT k, v FROM kv WHERE k LIKE ?", (prefix + "%",))}
 
 
 def kv_set(conn, k: str, v) -> None:
