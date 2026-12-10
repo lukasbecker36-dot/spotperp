@@ -49,6 +49,8 @@ def _f(name: str, default: float) -> float:
 
 # ── Trader (trader.py: live perp-perp execution on the two arb sub-accounts) ──
 TRADE_DB_FILE = DATA_DIR / "arb_trades.db"
+SCORE_HISTORY_DB = DATA_DIR / "arb_scores.db"
+EQUITY_SNAPSHOT_MINUTES = float(os.environ.get("EQUITY_SNAPSHOT_MINUTES", "15"))   # /equity history (control bot)                    # /screen scores per scan, for /scores
 TRADER_HEARTBEAT_FILE = DATA_DIR / "trader_heartbeat.json"
 TRADING_ENABLED = os.environ.get("TRADING_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off", "")
 MAX_POSITION_USD = _f("MAX_POSITION_USD", 2000)            # per-leg notional cap for one /enter
@@ -117,6 +119,12 @@ FUNDING_HOLD_HOURS = float(os.environ.get("FUNDING_HOLD_HOURS", "168"))
 # /screen scores the HL-maker entry edge HELD over this long (the worst of the scans in the window), not one
 # scan's flicker: a level has to last before it ranks a pair.
 SCREEN_EDGE_HOLD_SECONDS = _f("SCREEN_EDGE_HOLD_SECONDS", 120)
+# Score alerts (/alert score N): a pair's /screen score at/above N for SCORE_ALERT_SUSTAIN_SECONDS alerts
+# once; it re-arms after SCORE_ALERT_REARM_MINUTES below. /scores replays the recorded scores.
+SCORE_ALERT_SUSTAIN_SECONDS = _f("SCORE_ALERT_SUSTAIN_SECONDS", 120)
+SCORE_ALERT_REARM_MINUTES = _f("SCORE_ALERT_REARM_MINUTES", 60)
+SCORE_ALERT_AUTO_PER_DAY = _f("SCORE_ALERT_AUTO_PER_DAY", 3)          # /alert score auto: about this many a day
+SCORE_HISTORY_DAYS = _f("SCORE_HISTORY_DAYS", 14)
 SCREEN_SCORE_HOLD_HOURS = float(os.environ.get("SCREEN_SCORE_HOLD_HOURS", "24"))
 FUNDING_ALERT_MIN_APR = float(os.environ.get("FUNDING_ALERT_MIN_APR", "0.25"))
 FUNDING_ALERT_MIN_VOLUME_USD = float(os.environ.get("FUNDING_ALERT_MIN_VOLUME_USD", "500000"))

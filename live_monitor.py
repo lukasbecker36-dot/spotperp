@@ -20,6 +20,7 @@ import basis
 import config
 import funding_arb as fa
 import scam_screen
+import score_alerts
 import store
 from auth import load_env
 from feeds import Books
@@ -67,6 +68,9 @@ class Engine:
         self.basis = basis.BasisHistory()
         self.basis_stats_ms = 0
         self.edge_hold = fa.EdgeHold()
+        self.score_db = score_alerts.connect()
+        self.score_state = score_alerts.AlertState()
+        self.score_level: float | None = None             # the level the state's episodes belong to
         self.books = Books(session)                       # HL touch for the pairs that matter (websocket)
         try:
             self.alerts = fa.AlertState.load(json.loads(config.FUNDING_ALERT_STATE_FILE.read_text()))
@@ -167,12 +171,43 @@ class Engine:
             await self._watch_touch(rows)
         except Exception:
             log.exception("HL touch watch failed")
+        try:
+            await self._score_alerts(rows, now, settings)
+        except Exception:
+            log.exception("score alerts failed")
         if settings["alerts"]:
             msgs = fa.plan_alerts(rows, self.alerts, now, min_apr=settings["min_apr"], min_vol=settings["min_vol"])
             for m in msgs:
                 log.info("alert: %s", m.splitlines()[0])
                 await self.notifier.alert(m)
             _write_json(config.FUNDING_ALERT_STATE_FILE, self.alerts.dump())
+
+    async def _score_alerts(self, rows: list[fa.Row], now: int, settings: dict) -> None:
+        """Record every pair's /screen score (for /scores) and alert on a crossing of /alert score LEVEL."""
+        try:
+            bstats = json.loads(config.BASIS_STATS_FILE.read_text()).get("pairs") or {}
+        except (FileNotFoundError, ValueError):
+            bstats = {}
+        scored = []
+        for r in rows:
+            if r.direction == 0 or r.hl_oi_capped:
+                continue
+            d = r.to_dict()
+            sc = fa.screen_score(d, bstats.get(r.key))
+            if sc is not None:
+                scored.append((d, sc))
+        score_alerts.record(self.score_db, now, [(d["key"], round(sc["score"], 2)) for d, sc in scored])
+        level = settings.get("score_level")
+        if level != self.score_level:                    # switched off or moved: start episodes afresh
+            self.score_state.reset()
+            self.score_level = level
+        if level is None:
+            return
+        for d, sc in scored:
+            if self.score_state.observe(now, d["key"], sc["score"], float(level)):
+                msg = score_alerts.format_alert(d, sc, float(level))
+                log.info("score alert: %s", msg.splitlines()[0])
+                await self.notifier.alert(msg)
 
     async def _watch_touch(self, rows: list[fa.Row]) -> None:
         """Stream HL books for open arb positions (always) and the best HL_TOUCH_WATCH_TOP pairs on the

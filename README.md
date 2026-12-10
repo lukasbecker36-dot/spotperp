@@ -63,6 +63,18 @@ Live perp-perp execution on the two arb sub-accounts, ported from the old perp-s
 `/screen [n] | all` · `/pair SYMBOL` (live books, basis now + 24h/7d p10/50/90 for taker-taker and HL-maker fills, funding by venue now/24h/3d/7d) · `/alert on|off|30|vol 1000000` · `/balance` (the two arb
 sub-accounts) · `/scam` · `/status` · `/log` · `/start` `/stop YES` `/restart` · `/update`
 
+Account and bookkeeping (ported from the spot-perp bot):
+
+- `/alert score LEVEL|auto|off` — alert when a pair's `/screen` score (entry edge held 2 min) holds at/above
+  LEVEL for 2 min; once per pair, re-armed after 60 min below. `/scores [days]` replays the recorded scores
+  (`data/arb_scores.db`, every scan, 14 days): alerts/day per level, and the `auto` level (≤3/day).
+- `/equity [days]` — value of both sub-accounts (HL perp+spot, Aster wallet + uPnL), daily closing marks,
+  chart. The control bot records a snapshot every 15 min (`equity` table in the trade DB).
+- `/pnl` — realised P&L of closed arbs today / 7d / all time, funding vs basis+fees.
+- `/recon` — the bot's legs (from its fills) against the venues' positions, plus untracked venue positions.
+- `/recompute ID|SYMBOL` — re-derive the entry edge from the fills; `/remove ID|SYMBOL YES` — stop tracking a
+  position closed by hand (no orders).
+
 ## Layout
 
 | File | Purpose |

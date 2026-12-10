@@ -105,6 +105,10 @@ class Aster:
         rows = await self._signed_get("/fapi/v3/positionRisk")
         return [r for r in rows if float(r.get("positionAmt") or 0) != 0]
 
+    async def balance(self) -> list[dict]:
+        """Futures balances of the signer's account: [{asset, balance (wallet), crossUnPnl, ...}]."""
+        return await self._signed_get("/fapi/v3/balance")
+
     async def income(self, symbol: str, income_type: str, start_ms: int) -> list[dict]:
         return await self._signed_get("/fapi/v3/income", symbol=symbol, incomeType=income_type,
                                       startTime=start_ms, limit=1000)

@@ -25,6 +25,7 @@ TRADE_HELP = """— trading (live, the two arb sub-accounts) —
 /stops ID|SYMBOL on|off — protective stops {stop:g}% short of liquidation on both legs (on by default)
 /auto ID|SYMBOL [off] — one-shot passive exit when the exit-opportunity alert fires
 /orders — managed positions and working entries/exits · /trades [n] — closed arbs · /fills [ID|SYMBOL] — one position's fills · /entrystats [days] — quoted vs achieved entry edge by maker venue
+/pnl — realised P&L (today, 7d, all time) · /recompute ID|SYMBOL — re-derive the entry edge from the fills · /remove ID|SYMBOL YES — stop tracking a position closed by hand
 /assetmode [single|multi] — the Aster sub-account's asset mode (no arg: show it). Isolated entries need single
 /flatten YES — close everything now (taker)"""
 
@@ -331,6 +332,29 @@ def cmd_orders(conn, rows: list[dict] | None = None, bstats_all: dict | None = N
     return "\n".join(out)
 
 
+def hedged_entry(fills, direction: int) -> dict | None:
+    """The entry as hedged pairs: replay only entry + unwind fills, each unwind closing the clip it undid
+    (LIFO), so coins bought/sold back don't count towards the edge — plus what the unwinds cost."""
+    ent = {"aster": store.Leg(), "hl": store.Leg()}
+    unw_q = unw_fee = 0.0
+    for f in fills:
+        if f["phase"] in ("entry", "unwind"):
+            ent[f["venue"]].apply(f["qty"], f["price"], f["fee"], lifo=f["phase"] == "unwind")
+        if f["phase"] == "unwind":
+            unw_q += abs(f["qty"])
+            unw_fee += f["fee"]
+    ea, eh = ent["aster"], ent["hl"]
+    hq = min(abs(ea.qty), abs(eh.qty))
+    if not (hq and ea.avg and eh.avg):
+        return None
+    usd = hq * ea.avg
+    price = -(ea.realized + eh.realized)
+    cost = price + unw_fee
+    return {"qty": hq, "usd": usd, "aster": ea.avg, "hl": eh.avg,
+            "edge": am.edge_bps(ea.avg, eh.avg, direction, "enter"), "unwound": unw_q, "unwind_price": price,
+            "unwind_fees": unw_fee, "unwind_cost": cost, "unwind_bps": cost / usd * 1e4}
+
+
 def cmd_fills(conn, args: list[str]) -> str:
     """/fills ID|SYMBOL — every fill of one position on both venues, in order, then the legs, the hedged-pair
     entry edge and where the P&L came from. Default: the position with the most recent fill."""
@@ -358,29 +382,14 @@ def cmd_fills(conn, args: list[str]) -> str:
     for v in ("aster", "hl"):
         L = lg[v]
         out.append(f"{v:<5} open {L.qty:+g} @ {L.avg:g} · realised {L.realized:+.2f} · fees {L.fees:.2f}")
-    # The entry as hedged pairs: replay only entry + unwind fills, unwinds closing the clip they undid (LIFO),
-    # so coins bought/sold back don't count towards the edge — then charge what the unwinds cost.
-    ent = {"aster": store.Leg(), "hl": store.Leg()}
-    unw_q = unw_fee = 0.0
-    for f in fills:
-        if f["phase"] in ("entry", "unwind"):
-            ent[f["venue"]].apply(f["qty"], f["price"], f["fee"], lifo=f["phase"] == "unwind")
-        if f["phase"] == "unwind":
-            unw_q += abs(f["qty"])
-            unw_fee += f["fee"]
-    ea, eh = ent["aster"], ent["hl"]
-    hq = min(abs(ea.qty), abs(eh.qty))
-    if hq and ea.avg and eh.avg:
-        edge = am.edge_bps(ea.avg, eh.avg, p["direction"], "enter")
-        usd = hq * ea.avg
-        out.append(f"entry, hedged pairs: {hq:g} (~${usd:,.0f} a leg) @ Aster {ea.avg:g} / HL {eh.avg:g} → "
-                   f"{edge:+.1f}bp locked")
-        if unw_q:
-            cost = -(ea.realized + eh.realized) + unw_fee
-            cbp = cost / usd * 1e4
-            out.append(f"unwinds: {unw_q:g} unhedged coins bought/sold back, cost ${cost:.2f} (price "
-                       f"${-(ea.realized + eh.realized):.2f} + taker fees ${unw_fee:.2f}) = {cbp:.1f}bp of the "
-                       f"hedged $ → net entry {edge - cbp:+.1f}bp")
+    h = hedged_entry(fills, p["direction"])
+    if h:
+        out.append(f"entry, hedged pairs: {h['qty']:g} (~${h['usd']:,.0f} a leg) @ Aster {h['aster']:g} / "
+                   f"HL {h['hl']:g} → {h['edge']:+.1f}bp locked")
+        if h["unwound"]:
+            out.append(f"unwinds: {h['unwound']:g} unhedged coins bought/sold back, cost ${h['unwind_cost']:.2f} "
+                       f"(price ${h['unwind_price']:.2f} + taker fees ${h['unwind_fees']:.2f}) = "
+                       f"{h['unwind_bps']:.1f}bp of the hedged $ → net entry {h['edge'] - h['unwind_bps']:+.1f}bp")
     if p["entry_edge_bps"] is not None:
         out.append(f"recorded entry edge {p['entry_edge_bps']:+.1f}bp")
     bal = lg["aster"].qty + lg["hl"].qty
@@ -448,6 +457,68 @@ def cmd_trades(conn, args: list[str]) -> str:
         out.append(f"#{p['id']} {p['key']} {p['state']} {held:.0f}h: P&L ${pnl:+.2f} (funding ${p['funding_usd'] or 0:+.2f})"
                    + (f" · {p['note']}" if p["note"] else ""))
     return "\n".join(out + [f"total ${tot:+.2f}"])
+
+
+def cmd_pnl(conn) -> str:
+    """Realised P&L of the arbs the bot closed (and entries that ended flat after unwinds): today, 7 days,
+    all time, split into price, funding and fees where known. /equity is the whole account."""
+    rows = conn.execute("SELECT * FROM positions WHERE state IN ('CLOSED','CANCELLED') AND realized_usd IS NOT NULL"
+                        ).fetchall()
+    now = store.now_ms()
+    day0 = now - now % 86_400_000
+    out = ["realised P&L, closed arbs (UTC days)"]
+    for label, since in (("today", day0), ("7 days", now - 7 * 86_400_000), ("all time", 0)):
+        rs = [r for r in rows if (r["closed_ms"] or r["created_ms"]) >= since]
+        tot = sum(r["realized_usd"] for r in rs)
+        fund = sum(r["funding_usd"] or 0 for r in rs)
+        closed = sum(r["state"] == "CLOSED" for r in rs)
+        out.append(f"{label:<9} ${tot:+,.2f} · funding ${fund:+,.2f}, basis+fees ${tot - fund:+,.2f} · "
+                   f"{closed} closed" + (f", {len(rs) - closed} flat entries" if len(rs) > closed else ""))
+    open_n = len([p for p in store.active(conn) if p["state"] == store.OPEN])
+    out.append(f"{open_n} open (not counted: /pos for their P&L) — /equity for the whole account, /trades per arb")
+    return "\n".join(out)
+
+
+def cmd_remove(conn, args: list[str]) -> str:
+    """/remove ID|SYMBOL YES — stop tracking a position closed by hand on the venues. No orders are sent."""
+    if not args:
+        return "usage: /remove ID|SYMBOL YES — stop tracking a position you closed by hand (no orders sent)"
+    p = store.find(conn, args[0])
+    if p is None:
+        return f"no active position {args[0]} (/orders)"
+    if p["state"] in (store.PENDING, store.ENTERING, store.EXITING):
+        return f"#{p['id']} {p['key']} is {p['state']}: /cancel {p['id']} first"
+    if not (len(args) > 1 and args[-1] == "YES"):
+        lg = store.legs(conn, p["id"])
+        return (f"#{p['id']} {p['key']}: the bot holds Aster {lg['aster'].qty:+g} / HL {lg['hl'].qty:+g}. "
+                f"/remove {p['id']} YES marks it closed WITHOUT trading — only if you closed it on the venues "
+                f"yourself (/recon shows what the venues hold)")
+    store.update(conn, p["id"], state=store.CLOSED, closed_ms=store.now_ms(), note="removed by hand (/remove)")
+    store.journal(conn, f"#{p['id']} {p['key']} removed by hand")
+    return f"#{p['id']} {p['key']} no longer tracked (marked closed; no P&L booked — the venues have the truth)"
+
+
+def cmd_recompute(conn, args: list[str]) -> str:
+    """/recompute ID|SYMBOL — re-derive the stored entry edge from the fills (hedged pairs, unwinds LIFO)."""
+    if not args:
+        return "usage: /recompute ID|SYMBOL"
+    p = store.find(conn, args[0])
+    if p is None:
+        return f"no active position {args[0]} (/orders)"
+    fills = conn.execute("SELECT * FROM fills WHERE position_id=? ORDER BY id", (p["id"],)).fetchall()
+    h = hedged_entry(fills, p["direction"])
+    if h is None:
+        return f"#{p['id']} {p['key']}: no hedged entry fills to derive an edge from"
+    old = p["entry_edge_bps"]
+    lg = store.legs(conn, p["id"])
+    note = "" if abs(abs(lg["aster"].qty) - abs(lg["hl"].qty)) < 1e-9 else \
+        f"\n⚠️ legs differ: Aster {lg['aster'].qty:+g} / HL {lg['hl'].qty:+g}"
+    if old is not None and abs(h["edge"] - old) < 0.05:
+        return f"#{p['id']} {p['key']}: entry edge {old:+.1f}bp already matches the fills ({h['qty']:g} hedged){note}"
+    store.update(conn, p["id"], entry_edge_bps=h["edge"])
+    store.journal(conn, f"#{p['id']} entry edge recomputed {old} -> {h['edge']:.2f}bp (/recompute)")
+    return (f"#{p['id']} {p['key']}: entry edge {'?' if old is None else f'{old:+.1f}'} → {h['edge']:+.1f}bp "
+            f"from {h['qty']:g} hedged (net of unwinds {h['edge'] - h['unwind_bps']:+.1f}bp){note}")
 
 
 def managed_line(conn, key: str) -> str | None:

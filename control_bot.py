@@ -19,6 +19,9 @@ import aiohttp
 import config
 import funding_arb as fa
 import positions as pos
+import equity
+import recon
+import score_alerts
 import store
 import trade_cmds as tc
 from auth import load_aster_credentials, load_aster_sub_credentials, load_env, load_telegram_credentials
@@ -35,6 +38,8 @@ HELP = """Funding arb (Aster <-> Hyperliquid perps) — screener, alerts and a m
 /screen all [n] — every pair, including ones whose now/24h/3d gaps disagree
 /pair SYMBOL — one pair in detail (BTC, kPEPE, TSLA, xyz:TSLA, ASTERUSDT)
 /alert — alert settings; /alert on|off; /alert 30 (min net %/yr); /alert vol 1000000 (min 24h volume)
+/alert score LEVEL|auto|off — alert when a pair's /screen score holds at/above LEVEL · /scores [days] — how often each level fires
+/equity [days] — account value of both sub-accounts, daily change and chart · /recon — the bot's legs vs the venues
 /pos — open arb positions: each leg's uPnL, funding, fees; total P&L; basis; close-now P&L
 /balance — the arb sub-accounts on both venues (HL perp/spot, Aster futures USDT)
 /scam [n] | /scam neg | /scam SYMBOL — scam-candidate screen (insider-squeeze setups; hourly)
@@ -47,7 +52,7 @@ HELP = """Funding arb (Aster <-> Hyperliquid perps) — screener, alerts and a m
 BOT_COMMANDS = [
     {"command": "screen", "description": "Arb board scored on basis + funding: [n] | all"},
     {"command": "pair", "description": "One pair in detail: SYMBOL"},
-    {"command": "alert", "description": "Alert settings: on|off | min %/yr | vol USD"},
+    {"command": "alert", "description": "Alert settings: on|off | min %/yr | vol USD | score LEVEL|auto|off"},
     {"command": "pos", "description": "Open arb positions: P&L, funding, fees, basis | set | clear"},
     {"command": "enter", "description": "Maker entry: SYMBOL NOTIONAL [min_edge] [maker=hl|aster]"},
     {"command": "exit", "description": "Close: ID|SYMBOL now|passive [target] [qty] | cancel"},
@@ -55,6 +60,12 @@ BOT_COMMANDS = [
     {"command": "orders", "description": "Positions, exit target vs exit edge now + 24h range"},
     {"command": "fills", "description": "One position's fills, legs and P&L: [ID|SYMBOL]"},
     {"command": "assetmode", "description": "Aster sub-account asset mode: [single|multi]"},
+    {"command": "scores", "description": "Score history: alerts/day per /alert score level"},
+    {"command": "equity", "description": "Account value of both sub-accounts, daily change + chart"},
+    {"command": "pnl", "description": "Realised P&L: today, 7d, all time"},
+    {"command": "recon", "description": "Bot's legs vs what the venues hold"},
+    {"command": "recompute", "description": "Re-derive a position's entry edge from fills: ID|SYMBOL"},
+    {"command": "remove", "description": "Stop tracking a position closed by hand: ID|SYMBOL YES"},
     {"command": "entrystats", "description": "Entries: quoted vs achieved edge by maker venue"},
     {"command": "trades", "description": "Closed arbs and P&L"},
     {"command": "adopt", "description": "Manage a pair already open: SYMBOL"},
@@ -125,6 +136,7 @@ class ControlBot:
     async def run(self) -> None:
         log.info("control bot started, allowed chats: %s", self._allowed)
         await self._register_commands()
+        asyncio.create_task(self._equity_loop())
         while True:
             try:
                 for update in await self._get_updates():
@@ -189,6 +201,18 @@ class ControlBot:
             return await self._cmd_pair(args)
         if command == "alert":
             return self._cmd_alert(args)
+        if command == "scores":
+            return self._cmd_scores(args)
+        if command == "equity":
+            return await self._cmd_equity(args)
+        if command == "pnl":
+            return tc.cmd_pnl(self._tconn())
+        if command == "recon":
+            return await self._cmd_recon()
+        if command == "remove":
+            return tc.cmd_remove(self._tconn(), args)
+        if command == "recompute":
+            return tc.cmd_recompute(self._tconn(), args)
         if command == "pos":
             return await self._cmd_pos(args)
         if command in ("enter", "exit", "adopt"):
@@ -269,6 +293,8 @@ class ControlBot:
                 "hl": None if isinstance(h, BaseException) else h}
 
     def _cmd_alert(self, args: list[str]) -> str:
+        if args and args[0].lower() == "score":
+            return self._alert_score(args[1:])
         if args:
             a = args[0].lower()
             if a in ("on", "off"):
@@ -288,7 +314,74 @@ class ControlBot:
         return (f"funding-arb alerts {'ON' if s['alerts'] else 'OFF'}: when a pair's estimated net clears "
                 f"{s['min_apr']:.0%}/yr over a {config.FUNDING_HOLD_HOURS / 24:.0f}-day hold, with at least "
                 f"${s['min_vol'] / 1e3:,.0f}k 24h volume on both venues, now/24h/3d gaps agreeing, held "
-                f"{config.FUNDING_ALERT_SUSTAIN_SECONDS / 60:.0f} min. One alert per episode; a note when it fades.")
+                f"{config.FUNDING_ALERT_SUSTAIN_SECONDS / 60:.0f} min. One alert per episode; a note when it fades.\n"
+                + self._score_alert_line(s))
+
+    @staticmethod
+    def _score_alert_line(s: dict) -> str:
+        lv = s.get("score_level")
+        if lv is None:
+            return "score alerts OFF (/alert score LEVEL | auto; /scores shows how often each level fires)"
+        return (f"score alerts at {lv:g}: when a pair's /screen score holds ≥ {lv:g} for "
+                f"{config.SCORE_ALERT_SUSTAIN_SECONDS / 60:g} min; once per pair, re-armed after "
+                f"{config.SCORE_ALERT_REARM_MINUTES:g} min below (/alert score off)")
+
+    def _alert_score(self, args: list[str]) -> str:
+        usage = "usage: /alert score LEVEL | auto | off"
+        if not args:
+            return self._score_alert_line(fa.load_settings())
+        a = args[0].lower()
+        if a == "off":
+            fa.save_settings(score_level=None)
+        elif a == "auto":
+            now = int(time.time() * 1000)
+            hist = score_alerts.history(self._sconn(), config.SCORE_HISTORY_DAYS, now)
+            lv = score_alerts.auto_level(hist)
+            if lv is None:
+                return "no score history yet: the engine records scores every scan once deployed — try in a day"
+            fa.save_settings(score_level=lv)
+        else:
+            try:
+                fa.save_settings(score_level=float(a))
+            except ValueError:
+                return usage
+        return self._score_alert_line(fa.load_settings())
+
+    def _sconn(self):
+        if getattr(self, "_score_conn", None) is None:
+            self._score_conn = score_alerts.connect()
+        return self._score_conn
+
+    def _cmd_scores(self, args: list[str]) -> str:
+        """How often each score level is reached, from recorded history — the data for an /alert level."""
+        try:
+            days = float(args[0]) if args else config.SCORE_HISTORY_DAYS
+        except ValueError:
+            return "usage: /scores [days]"
+        hist = score_alerts.history(self._sconn(), days, int(time.time() * 1000))
+        span = score_alerts.span_days(hist)
+        if not hist or span <= 0:
+            return "no score history yet (the engine records every pair's /screen score each scan once deployed)"
+        scores = sorted(r[2] for r in hist)
+        cur = fa.load_settings().get("score_level")
+        lad = score_alerts.ladder(hist)
+        if cur is not None and all(r["level"] != cur for r in lad):
+            lad = score_alerts.ladder(hist, sorted({r["level"] for r in lad} | {cur}))
+        out = [f"/screen scores: {span:.1f} days, {len(hist):,} rows, median {scores[len(scores) // 2]:+.0f}, "
+               f"max {scores[-1]:+.0f}",
+               f"{'level':>7}{'alerts/day':>12}{'pairs':>7}", "-" * 26]
+        for r in lad:
+            mark = "  ← current" if cur is not None and r["level"] == cur else ""
+            out.append(f"{r['level']:>7.0f}{r['per_day']:>12.1f}{r['names']:>7}{mark}")
+        auto = score_alerts.auto_level(hist)
+        if auto is not None:
+            out.append(f"auto (≤{config.SCORE_ALERT_AUTO_PER_DAY:g}/day): {auto:g}")
+        out.append(f"alerts/day = what /alert score at that level would have sent: one per pair once it holds "
+                   f"{config.SCORE_ALERT_SUSTAIN_SECONDS / 60:g} min, re-armed after "
+                   f"{config.SCORE_ALERT_REARM_MINUTES:g} min below. A LOW level can look quiet too (pairs "
+                   "sitting above it all day alert once): auto walks down from the top and stops where it "
+                   "first gets noisy.")
+        return "\n".join(out)
 
     async def _cmd_pos(self, args: list[str]) -> str:
         snap, _ = _snapshot()
@@ -387,6 +480,52 @@ class ControlBot:
         if getattr(self, "_trade_conn", None) is None:
             self._trade_conn = store.connect()
         return self._trade_conn
+
+    # ── account value / reconciliation ──
+
+    async def _equity_now(self) -> equity.Equity:
+        return await equity.snapshot(self._session, load_aster_sub_credentials())
+
+    async def _equity_loop(self) -> None:
+        """Record the two sub-accounts' value every EQUITY_SNAPSHOT_MINUTES for /equity's history."""
+        while True:
+            try:
+                equity.record(self._tconn(), await self._equity_now())
+            except Exception:
+                log.exception("equity snapshot failed")
+            await asyncio.sleep(config.EQUITY_SNAPSHOT_MINUTES * 60)
+
+    async def _cmd_equity(self, args: list[str]) -> str:
+        try:
+            days = float(args[0]) if args else 14.0
+        except ValueError:
+            return "usage: /equity [days]"
+        eq = await self._equity_now()
+        return equity.format_equity(eq, equity.daily_marks(self._tconn(), days),
+                                    equity.series(self._tconn(), days), days)
+
+    async def _cmd_recon(self) -> str:
+        notes = []
+        hl_states = None
+        hl_sub = os.environ.get("HL_SUBACCOUNT_ADDRESS") or config.HL_SUBACCOUNT_ADDRESS
+        if hl_sub:
+            try:
+                hl = Hyperliquid(self._session)
+                hl_states = [await hl.clearinghouse(hl_sub, dex) for dex in config.HL_DEXES]
+            except VenueError as e:
+                notes.append(f"HL read failed: {e}")
+        else:
+            notes.append("HL: HL_SUBACCOUNT_ADDRESS not set")
+        aster_rows = None
+        creds = load_aster_sub_credentials()
+        if creds:
+            try:
+                aster_rows = await Aster(self._session, creds).position_risk()
+            except VenueError as e:
+                notes.append(f"Aster read failed: {e}")
+        else:
+            notes.append("Aster: the sub-account's API wallet isn't set (ASTER_SUB_API_KEY/SECRET)")
+        return "\n".join([recon.reconcile(self._tconn(), aster_rows, hl_states)] + notes)
 
     async def _cmd_balance(self) -> str:
         lines = []
