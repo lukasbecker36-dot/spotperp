@@ -426,6 +426,8 @@ def exit_timing(row, direction: int, now_ms: int | None = None) -> dict | None:
     if s is None:
         return None
     net = s["bp"] + s["interval"] * s["hl_h"]            # the next Aster interval's funding, at today's rates
+    if net > -config.FUNDING_TIMING_MIN_BPS:             # too small to be worth an exit (ASTER #17: -0.5bp)
+        return None
     mins, at, nxt = s["mins"], s["at"], (row.get("next_aster_ms") if isinstance(row, dict) else row.next_aster_ms)
     since = s["interval"] * 60 - mins                    # minutes since the last Aster settlement
     head = (f"Aster {s['bp']:+.1f}bp at {at} ({s['interval']:g}h worth), HL {s['hl_h']:+.1f}bp/h → the next "

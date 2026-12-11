@@ -688,3 +688,11 @@ def test_alert_disloc_setting(tmp_path, monkeypatch):
     out = bot._cmd_alert(["disloc", "30"])
     assert "dislocation alerts ON" in out and "≥30bp expected after fees" in out
     assert "usage" in bot._cmd_alert(["disloc", "lots"])
+
+
+def test_exit_timing_ignores_a_trivial_net(monkeypatch):
+    monkeypatch.setattr(config, "FUNDING_TIMING_MIN_BPS", 5)
+    now = int(time.time() * 1000)
+    # ASTER #17: Aster ~0 at settlement, HL -0.1bp/h against the long-HL... nets -0.5bp: not worth an alert
+    d = {"aster_now_h": 0.0, "hl_now_h": 0.00001, "aster_interval_h": 4.0, "next_aster_ms": now + 30 * 60_000}
+    assert fa.exit_timing(d, 1, now) is None

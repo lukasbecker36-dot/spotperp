@@ -554,7 +554,7 @@ class Trader:
                     fired.append(f"{name} exit edge {edge:+.1f}bp is at its 24h p90 ({p90:+.1f}); closing locks "
                                  f"{gain:+.1f}bp of basis after fees vs {need:.1f}bp = "
                                  f"{config.EXIT_ALERT_FUNDING_DAYS:g}d of funding at the current gap")
-        if row:
+        if row and not store.kv_get(self.conn, f"no-exit-alerts-{p['id']}"):      # /exitalerts ID off mutes it
             timing = fa.exit_timing(row, d)
             if timing and self._once(f"ftiming-{p['id']}-{timing['key']}", 6 * 3600):
                 p50 = (basis.maker_pcts(stats, d, "exit")[0] or [None] * 3)[1]

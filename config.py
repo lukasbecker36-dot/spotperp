@@ -153,6 +153,9 @@ ENTRY_WINDOW_MINUTES = _f("ENTRY_WINDOW_MINUTES", 60)
 # before the exit window, and the "exit now" alert up to this long after an Aster settlement that paid you.
 FUNDING_TIMING_HEADSUP_MINUTES = _f("FUNDING_TIMING_HEADSUP_MINUTES", 60)
 FUNDING_TIMING_AFTER_MINUTES = _f("FUNDING_TIMING_AFTER_MINUTES", 20)
+# ...only when the next interval nets at least this much against the position (bp): a fraction of a bp isn't
+# worth paying an exit's spread for.
+FUNDING_TIMING_MIN_BPS = _f("FUNDING_TIMING_MIN_BPS", 5)
 # /screen dislocation flag: a pair whose HELD entry edge (either direction) is DISLOCATION_OVER_P90_BPS over
 # its 24h p90 while HL has moved DISLOCATION_MOVE_BPS within DISLOCATION_MOVE_MINUTES in the direction that
 # makes Aster the laggard (falling -> short Aster rich; rising -> long Aster cheap). UMA #12: +44bp in a 15%
