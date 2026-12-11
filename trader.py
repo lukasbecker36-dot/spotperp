@@ -350,6 +350,21 @@ class Trader:
             vh = float((hp.get(p["hl_coin"]) or {}).get("szi") or 0)
             if await self._one_leg_gone(p, lg, va, vh, step):
                 continue
+            # Both legs flat on the venues while the bot still holds something: closed outside the bot (by hand,
+            # or only dust left in its books — AERO #1 alerted every 30 min). After it has read flat for
+            # FLAT_CONFIRM_SECONDS (not one odd empty read), stop tracking it.
+            flat = abs(va) < step and abs(vh) < step
+            if self._sustained(f"flat-{p['id']}", flat, time.time(), config.FLAT_CONFIRM_SECONDS):
+                await self._cancel_stops(p)
+                store.update(self.conn, p["id"], state=store.CLOSED, closed_ms=store.now_ms(),
+                             note="closed outside the bot (both legs flat on the venues)")
+                store.journal(self.conn, f"#{p['id']} {p['key']} closed outside the bot")
+                await self.n.alert(f"ℹ️ arb #{p['id']} {p['key']}: both legs are flat on the venues — marked closed "
+                                   f"(closed outside the bot; its P&L isn't booked — the venues have the fills). "
+                                   f"The bot had Aster {lg['aster'].qty:+g} / HL {lg['hl'].qty:+g} on its books.")
+                continue
+            if flat:
+                continue                                 # flat, confirming: no mismatch alert meanwhile
             if abs(va - lg["aster"].qty) >= step or abs(vh - lg["hl"].qty) >= step:
                 if self._once(f"integrity-{p['id']}-{va}-{vh}", 1800):
                     await self.n.alert(f"⚠️ arb #{p['id']} {p['key']}: venue sizes Aster {va:+g} / HL {vh:+g} differ "

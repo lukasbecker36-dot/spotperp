@@ -895,3 +895,37 @@ async def test_exitalerts_off_mutes_the_funding_flip_alert(tmp_path, monkeypatch
     store.kv_set(conn, f"no-exit-alerts-{pid}", None)
     await t._exit_alerts(store.get(conn, pid))
     assert any("turned against" in a for a in alerts)
+
+
+async def test_position_flat_on_both_venues_is_marked_closed(tmp_path, monkeypatch):
+    import trader as trmod
+    monkeypatch.setattr(config, "FLAT_CONFIRM_SECONDS", 0)
+    conn = store.connect(tmp_path / "t.db")
+    pid = store.create(conn, key="AERO", aster_symbol="AEROUSDT", hl_coin="AERO", kind="coin", direction=-1,
+                       maker="hl", state=store.OPEN, target_notional=300.0)
+    store.record_fill(conn, pid, "aster", "entry", 0.4, 0.31, 0.0, True, None)      # dust left in the books
+    store.record_fill(conn, pid, "hl", "entry", -1.0, 0.31, 0.0, True, None)
+    alerts = []
+
+    class N:
+        async def alert(self, m):
+            alerts.append(m)
+
+    class Ex:
+        def busy(self, pid):
+            return False
+
+    class V:
+        def step(self, p):
+            return 1.0
+    t = trmod.Trader.__new__(trmod.Trader)
+    t.conn, t.n, t.flags, t.ex, t.v = conn, N(), {}, Ex(), V()
+
+    async def flat():
+        return {}, {}
+    t._venue_positions = flat
+    await t.guard_once()
+    p = store.get(conn, pid)
+    assert p["state"] == store.CLOSED and "closed outside the bot" in p["note"]
+    assert any("both legs are flat on the venues — marked closed" in a for a in alerts)
+    assert not any("differ from the bot's" in a for a in alerts)
