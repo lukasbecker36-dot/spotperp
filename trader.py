@@ -555,7 +555,9 @@ class Trader:
         # which holds through daily flips — only once the 3-day and 7-day gaps are both against it.
         slow = (row or {}).get("carry_mode") == "slow"
         k1, k2, n1, n2 = ("gap_3d_h", "gap_7d_h", "3d", "7d") if slow else ("gap_now_h", "gap_24h_h", "now", "24h")
-        if row and row.get(k1) is not None and row.get(k2) is not None and row[k1] * d < 0 and row[k2] * d < 0:
+        muted = store.kv_get(self.conn, f"no-exit-alerts-{p['id']}")      # /exitalerts ID off
+        if (not muted and row and row.get(k1) is not None and row.get(k2) is not None and row[k1] * d < 0
+                and row[k2] * d < 0):
             if self._once(f"fundflip-{p['id']}", 6 * 3600):
                 await self.n.alert(f"↘️ arb #{p['id']} {p['key']}: funding has turned against the position "
                                    f"(gap {n1} {row[k1] * 8760:+.0%}/yr, {n2} {row[k2] * 8760:+.0%}/yr"

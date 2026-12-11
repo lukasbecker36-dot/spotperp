@@ -859,3 +859,39 @@ async def test_slow_mode_funding_flip_alert_waits_for_3d_and_7d(tmp_path, monkey
     snap.write_text(_json.dumps({"rows": [row]}))
     await t._exit_alerts(store.get(conn, pid))
     assert any("turned against" in a and "gap 3d" in a and "slow carry mode" in a for a in alerts)
+
+
+async def test_exitalerts_off_mutes_the_funding_flip_alert(tmp_path, monkeypatch):
+    import json as _json
+    import time as _time
+    import trader as trmod
+    now = int(_time.time() * 1000)
+    row = {"key": "XYZ", "aster_now_h": 0.0, "hl_now_h": 0.0, "aster_interval_h": 8.0, "next_aster_ms": now + 5 * 3_600_000,
+           "gap_now_h": -0.0005, "gap_24h_h": -0.0004, "gap_3d_h": -0.0002, "gap_7d_h": -0.0001}
+    snap = tmp_path / "snap.json"
+    snap.write_text(_json.dumps({"rows": [row]}))
+    monkeypatch.setattr(config, "FUNDING_SNAPSHOT_FILE", snap)
+    monkeypatch.setattr(config, "BASIS_STATS_FILE", tmp_path / "none.json")
+    conn = store.connect(tmp_path / "t.db")
+    pid = store.create(conn, key="XYZ", aster_symbol="XYZUSDT", hl_coin="XYZ", kind="coin", direction=1,
+                       maker="hl", state=store.OPEN, target_notional=300.0, entry_edge_bps=5.0)
+    books = FakeBooks()
+    books.set("hl", "XYZ", 100.0, 100.02)
+    books.set("aster", "XYZUSDT", 99.98, 100.0)
+    alerts = []
+
+    class N:
+        async def alert(self, m):
+            alerts.append(m)
+
+    class Ex:
+        def busy(self, pid):
+            return False
+    t = trmod.Trader.__new__(trmod.Trader)
+    t.conn, t.books, t.n, t.flags, t.ex = conn, books, N(), {}, Ex()
+    store.kv_set(conn, f"no-exit-alerts-{pid}", True)
+    await t._exit_alerts(store.get(conn, pid))
+    assert not any("turned against" in a for a in alerts)
+    store.kv_set(conn, f"no-exit-alerts-{pid}", None)
+    await t._exit_alerts(store.get(conn, pid))
+    assert any("turned against" in a for a in alerts)
