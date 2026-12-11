@@ -30,7 +30,7 @@ from venues import Aster, Hyperliquid, VenueError
 log = logging.getLogger("live_monitor")
 VOLUME_REFRESH_SECONDS = 300
 OI_CAP_REFRESH_SECONDS = 300                     # HL open-interest-cap list (weight 20 per dex)
-HISTORY_DAYS = 8
+HISTORY_DAYS = max(8, int(config.STABILITY_DAYS) + 1)   # enough for the 30-day gap stability
 BASIS_STATS_SECONDS = 600
 HL_HISTORY_PAUSE_S = 10.0         # ~6 HL calls/min: the per-IP budget is shared with ~15 other HL bots here
 
@@ -55,6 +55,8 @@ class Engine:
         self.vol_ms = 0
         self.hl_mkts: dict[str, dict] = {}
         self.aster_hist: dict[str, list[tuple[int, float]]] = {}
+        self.stab: dict[str, dict] = {}                  # pair key -> 30-day gap stability (hourly)
+        self._backfilled: set[str] = set()               # pairs refetched whole once for the longer window
         self.hl_hist: dict[str, list[tuple[int, float]]] = {}
         self.rows: list[fa.Row] = []
         self.hl_capped: set[str] = set()                 # HL coins at their open-interest cap
@@ -135,7 +137,11 @@ class Engine:
                 self.hl_capped, self.capped_ms = capped, now
             except Exception as e:                       # keep the last list; retry next scan
                 log.warning("HL OI-cap list failed: %s", e)
+        if not self.stab and self.aster_hist and self.pairs:   # at start, from the saved history
+            self._compute_stab()
         rows = []
+        settings = fa.load_settings()
+        carry_mode = settings.get("carry_mode", "fast")
         for p in self.pairs:
             pr, bk, m = prem.get(p.aster_symbol), books.get(p.aster_symbol), mkts.get(p.hl_coin)
             if not pr or not bk or not m:
@@ -145,13 +151,13 @@ class Engine:
                 next_aster_ms=pr["next_ms"], hl_rate_h=m["funding"], aster_bid=bk[0], aster_ask=bk[1],
                 hl_bid=m["bid"], hl_ask=m["ask"], aster_vol=self.aster_vol.get(p.aster_symbol, 0.0),
                 hl_vol=m["vol"], aster_hist=self.aster_hist.get(p.aster_symbol),
-                hl_hist=self.hl_hist.get(p.hl_coin), now_ms=now, hl_mid=m.get("mid")))
+                hl_hist=self.hl_hist.get(p.hl_coin), now_ms=now, hl_mid=m.get("mid"), carry_mode=carry_mode,
+                stab=self.stab.get(p.key)))
             rows[-1].hl_oi_capped = p.hl_coin in self.hl_capped
         for r in rows:                                   # HL's actual touch where it is streamed
             b = self.books.get("hl", r.key, refresh=False)
             if b and b.bid and b.ask:
                 r.hl_tbid, r.hl_task = b.bid, b.ask
-        settings = fa.load_settings()
         for r in rows:                                   # judged with the operator's /alert settings
             r.why_not = fa.why_not(r, settings["min_apr"], settings["min_vol"])
             r.alertable = not r.why_not
@@ -193,17 +199,22 @@ class Engine:
             if r.direction == 0 or r.hl_oi_capped:
                 continue
             d = r.to_dict()
+            unsteady = (r.aster_vol < config.FUNDING_ALERT_MIN_ASTER_VOL
+                        or (r.stab_eff is not None and (r.stab_eff < config.FUNDING_ALERT_MIN_EFF
+                                                        or r.stab_dir != r.direction)))
             sc = fa.screen_score(d, bstats.get(r.key))
             if sc is not None:
-                scored.append((d, sc))
-        score_alerts.record(self.score_db, now, [(d["key"], round(sc["score"], 2)) for d, sc in scored])
+                scored.append((d, sc, unsteady))
+        score_alerts.record(self.score_db, now, [(d["key"], round(sc["score"], 2)) for d, sc, _ in scored])
         level = settings.get("score_level")
         if level != self.score_level:                    # switched off or moved: start episodes afresh
             self.score_state.reset()
             self.score_level = level
         if level is None:
             return
-        for d, sc in scored:
+        for d, sc, unsteady in scored:
+            if unsteady:                                 # recorded for /scores, but never pinged
+                continue
             if self.score_state.observe(now, d["key"], sc["score"], float(level)):
                 msg = score_alerts.format_alert(d, sc, float(level))
                 log.info("score alert: %s", msg.splitlines()[0])
@@ -263,6 +274,11 @@ class Engine:
         for p in list(self.pairs):
             m = self.hl_mkts.get(p.hl_coin)
             tracked = p.hl_coin in self.hl_hist           # keep a pair once its volume briefly dips
+            if p.key not in self._backfilled:              # history shorter than the window: refetch it whole, once
+                self._backfilled.add(p.key)
+                for hist, k in ((self.aster_hist, p.aster_symbol), (self.hl_hist, p.hl_coin)):
+                    if hist.get(k) and hist[k][0][0] > start + 2 * 86_400_000:
+                        hist[k] = []
             if not m or (not tracked and min(m["vol"], self.aster_vol.get(p.aster_symbol, 0))
                          < config.FUNDING_HISTORY_MIN_VOLUME_USD):
                 continue
@@ -281,7 +297,16 @@ class Engine:
                 await asyncio.sleep(30)                  # rate-limited: back off before the next pair
         if self.hl_hist:
             _write_json(config.FUNDING_HISTORY_FILE, {"aster": self.aster_hist, "hl": self.hl_hist})
+        self._compute_stab()
         return n
+
+    def _compute_stab(self) -> None:
+        now = int(time.time() * 1000)
+        for p in list(self.pairs):
+            s = fa.stability(self.aster_hist.get(p.aster_symbol), self.hl_hist.get(p.hl_coin),
+                             self.intervals.get(p.aster_symbol, 8.0), now)
+            if s:
+                self.stab[p.key] = s
 
     @staticmethod
     async def _extend(prev, start_ms, fetch):

@@ -115,6 +115,14 @@ class Row:
     # HL-maker edges held over SCREEN_EDGE_HOLD_SECONDS (EdgeHold): "enter1"/"enter-1"/"exit1"/"exit-1" by
     # direction, the worst of the scans in the window; "secs" = how far back the scans go.
     held: dict = field(default_factory=dict)
+    # 30-day gap stability (stability()): efficiency |net|/gross, share of days on the side it favours, that
+    # side, its mean per hour, and the days of history it rests on. None until the history is there.
+    stab_eff: float | None = None
+    stab_days_right: float | None = None
+    stab_dir: int = 0
+    stab_mean_h: float | None = None
+    stab_days: float = 0.0
+    carry_mode: str = "fast"                # which rule set direction/est: fast = now/24h/3d, slow = 3d/7d
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -155,6 +163,55 @@ def taker_fee_aster(kind: str) -> float:
     return config.ASTER_TAKER_FEE_STOCK if kind == "stock" else config.ASTER_TAKER_FEE
 
 
+def stability(aster_hist: list | None, hl_hist: list | None, interval_h: float, now_ms: int,
+              days: float | None = None) -> dict | None:
+    """How steadily the gap held one side over `days`: an hourly gap series (each Aster settlement spread over
+    the hours it covers, HL's hourly prints), then eff = |net| / gross (1 = never against you, 0 = noise) and
+    the share of UTC days whose mean gap is on the net side. None with under 5 days of overlap."""
+    days = config.STABILITY_DAYS if days is None else days
+    if not aster_hist or not hl_hist:
+        return None
+    H = 3_600_000
+    end = now_ms - now_ms % H
+    start = end - int(days * 24) * H
+    n = (end - start) // H
+    a, h = [None] * n, [None] * n
+    pts = sorted(aster_hist)
+    for k, (t, r) in enumerate(pts):
+        iv = interval_h if k == 0 else max(1.0, min(8.0, round((t - pts[k - 1][0]) / H)))
+        for j in range(int(iv)):
+            i = (t - (j + 1) * H - start) // H
+            if 0 <= i < n:
+                a[i] = r / iv
+    for t, r in hl_hist:
+        i = (t - H - start) // H
+        if 0 <= i < n:
+            h[i] = r
+    g = [x - y if x is not None and y is not None else None for x, y in zip(a, h)]
+    v = [x for x in g if x is not None]
+    if len(v) < 24 * 5:
+        return None
+    net = sum(v)
+    d = 1 if net >= 0 else -1
+    gross = sum(abs(x) for x in v)
+    dm = []
+    for i in range(0, n - 23, 24):
+        xs = [x for x in g[i:i + 24] if x is not None]
+        if len(xs) >= 12:
+            dm.append(sum(xs) / len(xs))
+    return {"eff": abs(net) / gross if gross else 0.0, "dir": d, "mean_h": net / len(v),
+            "days_right": sum(1 for x in dm if x * d > 0) / len(dm) if dm else 0.0, "days": len(v) / 24}
+
+
+def estimate_slow(g3d: float | None, g7d: float | None) -> tuple[int, float]:
+    """Slow carry mode: a direction only when the 3-day and 7-day gaps agree, at the smaller of the two —
+    the daily flips the fast rule chases cost more in round trips than they earn (funding study 2026-12)."""
+    if g3d is None or g7d is None or g3d == 0 or (g3d > 0) != (g7d > 0):
+        return 0, 0.0
+    sign = 1 if g3d > 0 else -1
+    return sign, sign * min(abs(g3d), abs(g7d))
+
+
 def estimate(now_h: float, g24: float | None, g3d: float | None) -> tuple[int, float]:
     """(direction, conservative per-hour gap): the predicted gap counts only if the last 24h and 3 days
     paid the same way, and then only the smallest of the three in size."""
@@ -170,7 +227,7 @@ def estimate(now_h: float, g24: float | None, g3d: float | None) -> tuple[int, f
 def build_row(pair: Pair, *, aster_rate: float, aster_interval_h: float, next_aster_ms: int, hl_rate_h: float,
               aster_bid: float, aster_ask: float, hl_bid: float, hl_ask: float, aster_vol: float, hl_vol: float,
               aster_hist: list[tuple[int, float]] | None, hl_hist: list[tuple[int, float]] | None,
-              now_ms: int, hl_mid: float | None = None) -> Row:
+              now_ms: int, hl_mid: float | None = None, carry_mode: str = "fast", stab: dict | None = None) -> Row:
     a_h = aster_rate / aster_interval_h
     gap_now = a_h - hl_rate_h
 
@@ -185,7 +242,7 @@ def build_row(pair: Pair, *, aster_rate: float, aster_interval_h: float, next_as
         return None if a is None or h is None else a - h
 
     g24, g3d, g7d = gap(24), gap(72), gap(168)
-    direction, est = estimate(gap_now, g24, g3d)
+    direction, est = estimate_slow(g3d, g7d) if carry_mode == "slow" else estimate(gap_now, g24, g3d)
     a_mid = (aster_bid + aster_ask) / 2 if aster_bid > 0 and aster_ask > 0 else 0.0
     h_mid = (hl_bid + hl_ask) / 2 if hl_bid > 0 and hl_ask > 0 else 0.0
     a_spread = (aster_ask - aster_bid) / a_mid * 1e4 if a_mid else math.inf
@@ -203,6 +260,10 @@ def build_row(pair: Pair, *, aster_rate: float, aster_interval_h: float, next_as
               hl_24h_h=hw[24], hl_3d_h=hw[72], hl_7d_h=hw[168],
               aster_bid=aster_bid, aster_ask=aster_ask, hl_bid=hl_bid, hl_ask=hl_ask,
               hl_mid=hl_mid if hl_mid else h_mid)
+    row.carry_mode = carry_mode
+    if stab:
+        row.stab_eff, row.stab_days_right, row.stab_dir = stab["eff"], stab["days_right"], stab["dir"]
+        row.stab_mean_h, row.stab_days = stab["mean_h"], stab["days"]
     row.why_not = why_not(row)
     row.alertable = not row.why_not
     return row
@@ -217,9 +278,15 @@ def why_not(r: Row, min_apr: float | None = None, min_vol: float | None = None) 
     if r.gap_24h_h is None or r.gap_3d_h is None:
         return "no funding history yet"
     if r.direction == 0:
-        return "gap now / 24h / 3d disagree"
+        return "gap 3d / 7d disagree" if r.carry_mode == "slow" else "gap now / 24h / 3d disagree"
     if min(r.aster_vol, r.hl_vol) < min_vol:
         return f"volume < ${min_vol / 1e3:.0f}k on one venue"
+    if r.aster_vol < config.FUNDING_ALERT_MIN_ASTER_VOL:
+        return f"Aster volume < ${config.FUNDING_ALERT_MIN_ASTER_VOL / 1e3:.0f}k"
+    if r.stab_eff is not None and r.stab_eff < config.FUNDING_ALERT_MIN_EFF:
+        return f"unsteady {r.stab_days:.0f}d gap (eff {r.stab_eff:.2f})"
+    if r.stab_eff is not None and r.stab_dir != r.direction:
+        return f"against its {r.stab_days:.0f}d side"
     if abs(r.price_gap_bps) > config.FUNDING_MAX_PRICE_GAP_BPS:
         return f"venues {r.price_gap_bps:+.0f}bp apart"
     if r.net_apr < min_apr:
@@ -518,10 +585,14 @@ def screen_score(r: dict, bstats: dict | None, hold_h: float | None = None) -> d
     kind = r.get("kind", "coin")
     fees = 2 * (taker_fee_aster(kind) + maker_fee_hl(kind)) * 1e4
     carry_h = r["est_gap_h"] * d if r["direction"] else 0.0
-    carry = carry_h * hold_h * 1e4
+    # Carry counts in proportion to how steadily the gap has held its side over 30 days (eff), and not at all
+    # when today's direction is against that side: an unsteady gap's carry mostly flips away before it's paid.
+    eff = r.get("stab_eff")
+    steady = 1.0 if eff is None else (max(0.0, min(1.0, eff)) if r.get("stab_dir") == d else 0.0)
+    carry = carry_h * hold_h * 1e4 * steady
     return {"direction": d, "entry_now": entry_now, "entry_p10": ent[0] if ent else None,
             "entry_p90": ent[2] if ent else None, "exit_now": exit_now, "exit_p90": ext[2] if ext else None,
-            "exit_ref": exit_ref, "fees": fees, "carry_h": carry_h, "carry": carry,
+            "exit_ref": exit_ref, "fees": fees, "carry_h": carry_h, "carry": carry, "steady": steady,
             "score": entry_now + exit_ref - fees + carry, "history": bool(ext), "priced": ext_how,
             "held": held_ok}
 
@@ -537,7 +608,9 @@ def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_al
         sc = screen_score(r, (bstats_all or {}).get(r["key"]))
         if sc is not None:
             scored.append((sc, r))
-    scored.sort(key=lambda x: x[0]["score"], reverse=True)
+    # Names Aster barely trades go below the rest, whatever they score: their gaps last because they can't
+    # be traded at size (funding study 2026-12: ACE, SAGA, FET, CC — $2-30k a day).
+    scored.sort(key=lambda x: (x[1]["aster_vol"] < config.FUNDING_ALERT_MIN_ASTER_VOL, -x[0]["score"]))
     scored = scored[:n]
     hidden = [f"hidden, HL open interest at cap: {', '.join(capped)}"] if capped else []
     if not scored:
@@ -547,8 +620,8 @@ def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_al
     hold = config.SCREEN_SCORE_HOLD_HOURS
     lines = [f"funding-arb screen ({age_s:.0f}s old) — score = bp from entering now and holding {hold:g}h",
              f"{'pair':<10}{'dir':<11}{'score':>6}{'entry':>6}{'24h ent':>10}{'exitP90':>8}{'carry':>6}"
-             f"{'vol':>6}  flag",
-             "-" * 70]
+             f"{'steady':>8}{'vol':>6}  flag",
+             "-" * 78]
     soon: list[str] = []
     for sc, r in scored:
         rng = (f"{_b(sc['entry_p10'])}/{_b(sc['entry_p90'])}" if sc["entry_p10"] is not None else "-")
@@ -562,10 +635,16 @@ def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_al
             flag = f"{sf} · {flag}"
             soon.append(f"{r['key']}: " + settlement_line(aster_settlement(r, sc["direction"])))
         lines.append(f"{r['key'][:9]:<10}{short_dir(sc['direction']):<11}{sc['score']:>+6.0f}{_b(sc['entry_now']) + ('' if sc['held'] else '~'):>6}"
-                     f"{rng:>10}{ex:>8}{apr(sc['carry_h']):>6}{_usd_short(min(r['aster_vol'], r['hl_vol'])):>6}  "
-                     f"{flag}")
+                     f"{rng:>10}{ex:>8}{apr(sc['carry_h']):>6}{_steady(r, sc['direction']):>8}"
+                     f"{_usd_short(min(r['aster_vol'], r['hl_vol'])):>6}  {flag}")
     lines += [
-        "-" * 70,
+        "-" * 78,
+        f"steady = the gap's {config.STABILITY_DAYS:g}-day efficiency / share of days on its side (eff 1 = never "
+        "against you; '!' = today's direction is against its long-run side; '-' = history still building). "
+        "Carry counts in the score x eff (0 if against). Names Aster trades under "
+        f"${config.FUNDING_ALERT_MIN_ASTER_VOL / 1e3:.0f}k/day are listed last. "
+        + ("Carry mode SLOW: direction from the 3d and 7d gaps." if any(r.get("carry_mode") == "slow" for _, r in scored)
+           else "Carry mode fast: direction from the now/24h/3d gaps (/alert carry slow for 3d/7d)."),
         f"score = entry edge held {config.SCREEN_EDGE_HOLD_SECONDS / 60:g}m + exit edge 24h p90 - round-trip fees + carry x {hold:g}h, in bp. The basis "
         "is a ONE-OFF you capture once; funding is a STREAM.",
         "Edges are HL-maker (rest on HL, take Aster), + = in your favour. entry = the entry edge HELD over the "
@@ -587,6 +666,13 @@ def format_board(rows: list[dict], n: int, age_s: float, min_apr: float, show_al
         lines += ["", f"Aster settles within {config.ASTER_FUNDING_SOON_MINUTES:g}m (⚠ charges / 💰 pays your direction, "
                   "a whole interval at once):"] + soon
     return "\n".join(lines + hidden)
+
+
+def _steady(r: dict, d: int) -> str:
+    eff = r.get("stab_eff")
+    if eff is None:
+        return "-"
+    return f"{eff:.2f}/{(r.get('stab_days_right') or 0) * 100:.0f}" + ("!" if r.get("stab_dir") != d else "")
 
 
 def _usd_short(x: float) -> str:
@@ -715,6 +801,15 @@ def format_pair(r: dict, age_s: float, books: dict | None = None, bstats: dict |
     lines.append(f"{'gap A-HL':<13}{apr(r['gap_now_h']):>6}{apr(r['gap_24h_h']):>6}"
                  f"{apr(r['gap_3d_h']):>6}{apr(r['gap_7d_h']):>6}")
     lines.append(f"Aster pays every {r['aster_interval_h']:g}h (next {nxt}), HL hourly")
+    if r.get("stab_eff") is not None:
+        side = direction_label(r["stab_dir"])
+        verdict = ("steady" if r["stab_eff"] >= config.FUNDING_ALERT_MIN_EFF and r["stab_days_right"] >= 0.7
+                   else "UNSTEADY — flips more than it pays")
+        lines.append(f"{r['stab_days']:.0f}d gap: {apr(r['stab_mean_h'] * r['stab_dir'])} for {side}, eff "
+                     f"{r['stab_eff']:.2f}, {r['stab_days_right']:.0%} of days on that side — {verdict}"
+                     + ("" if r["stab_dir"] == d else " · today's gap is AGAINST that side"))
+    else:
+        lines.append(f"{config.STABILITY_DAYS:g}d gap stability: history still building")
     lines.append(settlement_line(aster_settlement(r, d), always=True))
     lines.append("")
     fees = r["cost_bps"] - r["aster_spread_bps"] - r["hl_spread_bps"]

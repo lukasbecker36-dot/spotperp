@@ -38,6 +38,7 @@ HELP = """Funding arb (Aster <-> Hyperliquid perps) — screener, alerts and a m
 /screen all [n] — every pair, including ones whose now/24h/3d gaps disagree
 /pair SYMBOL — one pair in detail (BTC, kPEPE, TSLA, xyz:TSLA, ASTERUSDT)
 /alert — alert settings; /alert on|off; /alert 30 (min net %/yr); /alert vol 1000000 (min 24h volume)
+/alert carry slow|fast — slow: pair direction (and the 'funding turned against you' alert) from the 3d/7d gaps
 /alert score LEVEL|auto|off — alert when a pair's /screen score holds at/above LEVEL · /scores [days] — how often each level fires
 /equity [days] — account value of both sub-accounts, daily change and chart · /recon — the bot's legs vs the venues
 /pos — open arb positions: each leg's uPnL, funding, fees; total P&L; basis; close-now P&L
@@ -309,6 +310,12 @@ class ControlBot:
     def _cmd_alert(self, args: list[str]) -> str:
         if args and args[0].lower() == "score":
             return self._alert_score(args[1:])
+        if args and args[0].lower() == "carry":
+            if len(args) < 2 or args[1].lower() not in ("slow", "fast"):
+                return ("usage: /alert carry slow|fast — slow: a pair's direction comes from the 3-day and 7-day "
+                        "gaps (holds through daily flips); fast: now / 24h / 3d")
+            fa.save_settings(carry_mode=args[1].lower())
+            args = []                                    # done: just show the settings
         if args:
             a = args[0].lower()
             if a in ("on", "off"):
@@ -329,7 +336,14 @@ class ControlBot:
                 f"{s['min_apr']:.0%}/yr over a {config.FUNDING_HOLD_HOURS / 24:.0f}-day hold, with at least "
                 f"${s['min_vol'] / 1e3:,.0f}k 24h volume on both venues, now/24h/3d gaps agreeing, held "
                 f"{config.FUNDING_ALERT_SUSTAIN_SECONDS / 60:.0f} min. One alert per episode; a note when it fades.\n"
-                + self._score_alert_line(s))
+                f"Also needs: Aster volume ≥ ${config.FUNDING_ALERT_MIN_ASTER_VOL / 1e3:,.0f}k and a "
+                f"{config.STABILITY_DAYS:g}-day gap that held its side (eff ≥ {config.FUNDING_ALERT_MIN_EFF:g}, same "
+                f"side as today) — score alerts too.\n"
+                f"carry mode {s.get('carry_mode', 'fast').upper()}: "
+                + ("direction from the 3-day and 7-day gaps (/alert carry fast for now/24h/3d)"
+                   if s.get("carry_mode") == "slow" else
+                   "direction from the now/24h/3d gaps (/alert carry slow for 3d/7d: holds through daily flips)")
+                + "\n" + self._score_alert_line(s))
 
     @staticmethod
     def _score_alert_line(s: dict) -> str:

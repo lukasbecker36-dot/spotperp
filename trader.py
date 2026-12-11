@@ -551,11 +551,16 @@ class Trader:
                        f"to hold through than a taker exit far below the median), or /exit {p['id']} now"
                        if timing["phase"] != "headsup" else f"/orders for the exit edge; /pair {p['key']}")
                 await self.n.alert(f"arb #{p['id']} {p['key']}: {timing['text']}{cost}. {how}.")
-        if row and row.get("gap_24h_h") is not None and row["gap_now_h"] * d < 0 and row["gap_24h_h"] * d < 0:
+        # Funding turned against the position: on the now and 24h gaps (fast mode), or — slow carry mode,
+        # which holds through daily flips — only once the 3-day and 7-day gaps are both against it.
+        slow = (row or {}).get("carry_mode") == "slow"
+        k1, k2, n1, n2 = ("gap_3d_h", "gap_7d_h", "3d", "7d") if slow else ("gap_now_h", "gap_24h_h", "now", "24h")
+        if row and row.get(k1) is not None and row.get(k2) is not None and row[k1] * d < 0 and row[k2] * d < 0:
             if self._once(f"fundflip-{p['id']}", 6 * 3600):
                 await self.n.alert(f"↘️ arb #{p['id']} {p['key']}: funding has turned against the position "
-                                   f"(gap now {row['gap_now_h'] * 8760:+.0%}/yr, 24h {row['gap_24h_h'] * 8760:+.0%}/yr). "
-                                   f"/pos for P&L; /exit {p['id']} now|passive to close.")
+                                   f"(gap {n1} {row[k1] * 8760:+.0%}/yr, {n2} {row[k2] * 8760:+.0%}/yr"
+                                   f"{', slow carry mode' if slow else ''}). /pos for P&L; /exit {p['id']} "
+                                   f"now|passive to close.")
         if not self._sustained(f"exit-{p['id']}", bool(fired), time.time(), config.EXIT_ALERT_SUSTAIN_SECONDS):
             fired = []
         if fired and self._once(f"exitedge-{p['id']}", 2 * 3600):

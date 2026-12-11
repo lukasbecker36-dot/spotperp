@@ -568,3 +568,70 @@ async def test_trader_skips_a_window_entry_whose_settlement_no_longer_pays(tmp_p
     store.kv_set(conn, "sched-enter-XYZ", sched)
     await t._run_scheduled_entries()
     assert ran == ["enter"]
+
+
+def _hist(rate_fn, days=30, every_h=8):
+    end = NOW - NOW % H
+    return [(end - k * every_h * H, rate_fn(k)) for k in range(int(days * 24 / every_h), -1, -1)]
+
+
+def test_stability_steady_vs_flipping():
+    steady = fa.stability(_hist(lambda k: 0.0008), _hist(lambda k: 0.00001, every_h=1), 8, NOW)
+    assert steady["eff"] > 0.99 and steady["dir"] == 1 and steady["days_right"] == 1.0 and steady["days"] > 29
+    flip = fa.stability(_hist(lambda k: 0.004 if (k // 3) % 2 else -0.004), _hist(lambda k: 0.0, every_h=1), 8, NOW)
+    assert flip["eff"] < 0.2 and 0.3 < flip["days_right"] < 0.7
+    assert fa.stability(_hist(lambda k: 0.0008, days=3), _hist(lambda k: 0.0, days=3, every_h=1), 8, NOW) is None
+
+
+def test_slow_carry_mode_uses_3d_and_7d():
+    assert fa.estimate_slow(0.0001, 0.0002) == (1, 0.0001)
+    assert fa.estimate_slow(0.0001, -0.0002) == (0, 0.0)
+    # today's gap flipped against a steady week: fast says no consistent gap, slow keeps the week's side
+    p = fa.Pair("XYZ", "XYZ", "XYZUSDT", "coin")
+    ah = [(NOW - i * 8 * H, 0.0016) for i in range(25)]
+    hh = [(NOW - i * H, 0.00001) for i in range(200)]
+    kw = dict(aster_rate=-0.0016, aster_interval_h=8.0, next_aster_ms=NOW + H, hl_rate_h=0.00001,
+              aster_bid=100.0, aster_ask=100.02, hl_bid=100.0, hl_ask=100.02, aster_vol=5e6, hl_vol=5e6,
+              aster_hist=ah, hl_hist=hh, now_ms=NOW)
+    assert fa.build_row(p, **kw).direction == 0
+    slow = fa.build_row(p, **kw, carry_mode="slow")
+    assert slow.direction == 1 and slow.carry_mode == "slow"
+
+
+def test_alert_bar_and_screen_use_stability_and_aster_volume():
+    good = _row()
+    stab = {"eff": 0.9, "dir": 1, "mean_h": 0.0001, "days_right": 0.9, "days": 30}
+    r = fa.build_row(fa.Pair("XYZ", "XYZ", "XYZUSDT", "coin"), aster_rate=0.0016, aster_interval_h=8.0,
+                     next_aster_ms=NOW + H, hl_rate_h=0.00001, aster_bid=100.0, aster_ask=100.02, hl_bid=100.0,
+                     hl_ask=100.02, aster_vol=5e6, hl_vol=5e6, aster_hist=None, hl_hist=None, now_ms=NOW, stab=stab)
+    good.stab_eff, good.stab_dir, good.stab_days_right, good.stab_days, good.stab_mean_h = 0.9, 1, 0.9, 30, 0.0001
+    assert fa.why_not(good) == "" and r.stab_eff == 0.9
+    good.stab_eff = 0.2
+    assert fa.why_not(good).startswith("unsteady 30d gap (eff 0.20)")
+    good.stab_eff, good.stab_dir = 0.9, -1
+    assert fa.why_not(good) == "against its 30d side"
+    good.stab_dir, good.aster_vol = 1, 20_000
+    assert "volume" in fa.why_not(good)
+    # /screen: carry scaled by eff, steady column, illiquid listed last
+    a, b = _row().to_dict(), _row().to_dict()
+    a.update(key="STEADY", stab_eff=0.9, stab_dir=1, stab_days_right=0.93)
+    b.update(key="FLIPPY", stab_eff=0.1, stab_dir=1, stab_days_right=0.5, aster_vol=6e6)
+    sa, sb = fa.screen_score(a, None), fa.screen_score(b, None)
+    assert sa["steady"] == 0.9 and sb["steady"] == 0.1 and sa["score"] > sb["score"]
+    thin = _row().to_dict()
+    thin.update(key="THIN", aster_vol=10_000, stab_eff=1.0, stab_dir=1, stab_days_right=1.0, est_gap_h=0.01)
+    board = fa.format_board([thin, b, a], 15, 5, 0.25)
+    order = [ln.split()[0] for ln in board.splitlines()[3:6]]
+    assert order == ["STEADY", "FLIPPY", "THIN"] and "0.90/93" in board and "steady =" in board
+    pair = fa.format_pair(a | {"stab_mean_h": 0.0001, "stab_days": 30}, 5)
+    assert "30d gap: +88% for short Aster / long HL, eff 0.90, 93% of days on that side — steady" in pair
+
+
+def test_alert_carry_mode_setting(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "FUNDING_SETTINGS_FILE", tmp_path / "s.json")
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    bot = control_bot.ControlBot.__new__(control_bot.ControlBot)
+    assert "carry mode FAST" in bot._cmd_alert([])
+    assert "carry mode SLOW" in bot._cmd_alert(["carry", "slow"]) and fa.load_settings()["carry_mode"] == "slow"
+    assert "usage" in bot._cmd_alert(["carry", "medium"])
+    assert "eff ≥ 0.5" in bot._cmd_alert([])

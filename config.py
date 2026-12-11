@@ -169,6 +169,12 @@ SCORE_HISTORY_DAYS = _f("SCORE_HISTORY_DAYS", 14)
 SCREEN_SCORE_HOLD_HOURS = float(os.environ.get("SCREEN_SCORE_HOLD_HOURS", "24"))
 FUNDING_ALERT_MIN_APR = float(os.environ.get("FUNDING_ALERT_MIN_APR", "0.25"))
 FUNDING_ALERT_MIN_VOLUME_USD = float(os.environ.get("FUNDING_ALERT_MIN_VOLUME_USD", "500000"))
+# 30-day gap stability (funding_arb.stability, from the engine's funding history): alerts need the gap to have
+# held its side (efficiency = |net| / gross ≥ this) and Aster to trade at least FUNDING_ALERT_MIN_ASTER_VOL
+# a day. The funding study (2026-12, 232 pairs): the big gaps sit on names Aster barely trades, or flip.
+FUNDING_ALERT_MIN_EFF = float(os.environ.get("FUNDING_ALERT_MIN_EFF", "0.5"))
+FUNDING_ALERT_MIN_ASTER_VOL = float(os.environ.get("FUNDING_ALERT_MIN_ASTER_VOL", "100000"))
+STABILITY_DAYS = float(os.environ.get("STABILITY_DAYS", "30"))
 FUNDING_ALERT_SUSTAIN_SECONDS = float(os.environ.get("FUNDING_ALERT_SUSTAIN_SECONDS", "900"))
 # Venues this far apart in price usually mean a stale oracle / different contract: never alert.
 FUNDING_MAX_PRICE_GAP_BPS = float(os.environ.get("FUNDING_MAX_PRICE_GAP_BPS", "200"))
