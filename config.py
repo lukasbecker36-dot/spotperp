@@ -103,8 +103,8 @@ FAST_PROMPT_COOLDOWN_SECONDS = _f("FAST_PROMPT_COOLDOWN_SECONDS", 600)
 # the websocket (REST cross-check at most every 20s); Aster queries are weight 1.
 ENTRY_RESTING_POLL_SECONDS = _f("ENTRY_RESTING_POLL_SECONDS", 0.25)
 GUARD_INTERVAL_SECONDS = _f("GUARD_INTERVAL_SECONDS", 30)
-LIQ_WARN_PCT = _f("LIQ_WARN_PCT", 20)                      # alert when mark is within this % of liquidation
-LIQ_DANGER_PCT = _f("LIQ_DANGER_PCT", 10)
+LIQ_WARN_PCT = _f("LIQ_WARN_PCT", 15)                      # alert when mark is within this % of liquidation
+LIQ_DANGER_PCT = _f("LIQ_DANGER_PCT", 8)
 STOP_BEFORE_LIQ_PCT = _f("STOP_BEFORE_LIQ_PCT", 5)         # protective stop this % short of the liq price
 # The guard re-arms a leg's stop when its size changes or the trigger it should have moves more than this
 # (margin top-up, add/reduce), and every STOP_VERIFY_SECONDS checks the stop order still exists on the venue
