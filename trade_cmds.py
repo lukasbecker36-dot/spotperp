@@ -30,6 +30,7 @@ TRADE_HELP = """— trading (live, the two arb sub-accounts) —
 /orders — managed positions and working entries/exits · /trades [n] — closed arbs · /fills [ID|SYMBOL] — one position's fills · /entrystats [days] — quoted vs achieved entry edge by maker venue
 /yes — within 30s of a ⚡ FAST MARKET prompt: pull the working maker order and hold until HL calms (advisory: no reply = it carries on)
 /enter ... at=window — start the hour before Aster's next settlement when it PAYS your side (collect the lump, skip HL's hours before it; finishes by the settlement) · at=after — start just after it (an entry is NOT started within 60m of a settlement that charges its direction unless at= or force) · /cancel SYMBOL drops a scheduled entry
+/exitalerts ID|SYMBOL off|on — mute the 🎯 exit-opportunity alerts for a position you're holding long (protective alerts stay on)
 /pnl — realised P&L (today, 7d, all time) · /recompute ID|SYMBOL — re-derive the entry edge from the fills · /remove ID|SYMBOL YES — stop tracking a position closed by hand
 /assetmode [single|multi] — the Aster sub-account's asset mode (no arg: show it). Isolated entries need single
 /flatten YES — close everything now (taker)"""
@@ -710,6 +711,25 @@ def cmd_trades(conn, args: list[str]) -> str:
         out.append(f"#{p['id']} {p['key']} {p['state']} {held:.0f}h: P&L ${pnl:+.2f} (funding ${p['funding_usd'] or 0:+.2f})"
                    + (f" · {p['note']}" if p["note"] else ""))
     return "\n".join(out + [f"total ${tot:+.2f}"])
+
+
+def cmd_exitalerts(conn, args: list[str]) -> str:
+    """/exitalerts ID|SYMBOL off|on — the 🎯 exit-opportunity alerts for one position (off to hold it).
+    The protective alerts (funding turned against it, exit windows, liquidation, stops) stay on."""
+    if not args:
+        off = [f"#{p['id']} {p['key']}" for p in store.active(conn) if store.kv_get(conn, f"no-exit-alerts-{p['id']}")]
+        return "exit-opportunity alerts off for: " + (", ".join(off) if off else "none") + \
+            " (/exitalerts ID off|on)"
+    p = store.find(conn, args[0])
+    if p is None:
+        return f"no active position {args[0]} (/orders)"
+    on = len(args) > 1 and args[1].lower() == "on"
+    store.kv_set(conn, f"no-exit-alerts-{p['id']}", None if on else True)
+    if on:
+        return f"#{p['id']} {p['key']}: exit-opportunity alerts back ON"
+    return (f"#{p['id']} {p['key']}: exit-opportunity (🎯) alerts OFF" + (" — and /auto won't fire" if p["auto_exit"] else "")
+            + ". Still on: funding turned against it, exit windows, liquidation and stop alerts. "
+              f"/exitalerts {p['id']} on to undo.")
 
 
 def cmd_pnl(conn) -> str:

@@ -73,6 +73,7 @@ BOT_COMMANDS = [
     {"command": "adopt", "description": "Manage a pair already open: SYMBOL"},
     {"command": "stops", "description": "Protective stops: list | ID|SYMBOL on|off"},
     {"command": "auto", "description": "Auto passive exit on the exit alert: ID|SYMBOL [off]"},
+    {"command": "exitalerts", "description": "Mute/unmute exit-opportunity alerts: ID|SYMBOL off|on"},
     {"command": "flatten", "description": "Close everything now (YES)"},
     {"command": "balance", "description": "Arb sub-account balances on both venues"},
     {"command": "scam", "description": "Scam-candidate screen: [n] | neg | SYMBOL"},
@@ -226,6 +227,8 @@ class ControlBot:
             return await self._cmd_yes()
         if command == "assetmode":
             return await tc.cmd_assetmode(self._tconn(), args)
+        if command == "exitalerts":
+            return tc.cmd_exitalerts(self._tconn(), args)
         if command in ("cancel", "stops", "auto"):
             return await tc.cmd_simple(self._tconn(), command, args)
         if command == "flatten":

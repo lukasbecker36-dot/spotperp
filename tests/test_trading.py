@@ -385,3 +385,12 @@ def test_orders_shows_the_traders_live_order_report(tmp_path, monkeypatch):
         "phase": "entry", "venue": "hl", "side": "BUY", "resting": False, "px": None, "qty": None,
         "since_ms": None, "edge": 3.1, "need": 6.0, "why": "edge +3.1 under +6.0", "ts_ms": now}}}))
     assert "▷ no entry order resting: edge +3.1 under +6.0" in tc.cmd_orders(conn, [], {})
+
+
+def test_exitalerts_toggle(tmp_path):
+    conn = store.connect(tmp_path / "t.db")
+    pid = store.create(conn, key="ASTER", aster_symbol="ASTERUSDT", hl_coin="ASTER", kind="coin", direction=1,
+                       maker="hl", state=store.OPEN, target_notional=300.0)
+    assert "OFF" in tc.cmd_exitalerts(conn, ["ASTER", "off"]) and store.kv_get(conn, f"no-exit-alerts-{pid}")
+    assert f"#{pid} ASTER" in tc.cmd_exitalerts(conn, [])
+    assert "back ON" in tc.cmd_exitalerts(conn, [str(pid), "on"]) and not store.kv_get(conn, f"no-exit-alerts-{pid}")

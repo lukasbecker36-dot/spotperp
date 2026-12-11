@@ -563,6 +563,8 @@ class Trader:
                                    f"now|passive to close.")
         if not self._sustained(f"exit-{p['id']}", bool(fired), time.time(), config.EXIT_ALERT_SUSTAIN_SECONDS):
             fired = []
+        if fired and store.kv_get(self.conn, f"no-exit-alerts-{p['id']}"):
+            fired = []                                   # /exitalerts ID off: holding for the long run
         if fired and self._once(f"exitedge-{p['id']}", 2 * 3600):
             msg = f"🎯 arb #{p['id']} {p['key']}: exit opportunity — " + "; ".join(fired)
             if p["auto_exit"] and not self.ex.busy(p["id"]):
