@@ -136,52 +136,55 @@ async def fetch(days: float) -> dict:
 
 # ── report ──
 
-def classify(a: dict, aster_vol: float, edgex_vol: float) -> str:
-    return fs.classify(a, min(aster_vol, edgex_vol))
+def classify(a: dict, aster_vol: float, other_vol: float) -> str:
+    return fs.classify(a, min(aster_vol, other_vol))
 
 
-def _why_avoid(a: dict, aster_vol: float, edgex_vol: float) -> str:
+def _why_avoid(a: dict, aster_vol: float, other_vol: float, venue: str = "edgeX") -> str:
     w = [x for x in fs._why_avoid(a, 1e18).split("; ") if x]
     if aster_vol < 50_000:
         w.append(f"Aster volume ${aster_vol / 1e3:.0f}k")
-    if edgex_vol < 50_000:
-        w.append(f"edgeX volume ${edgex_vol / 1e3:.0f}k")
+    if other_vol < 50_000:
+        w.append(f"{venue} volume ${other_vol / 1e3:.0f}k")
     return "; ".join(w)
 
 
-def report(raw: dict, round_trip_bps: float = ROUND_TRIP_BPS) -> tuple[str, list[dict]]:
+def report(raw: dict, round_trip_bps: float = ROUND_TRIP_BPS, venue: str = "edgeX",
+           key: str = "edgex") -> tuple[str, list[dict]]:
+    """Aster vs `venue`; each raw pair holds `key` = [(settle_ms, rate per interval, interval_h)] and `key`_vol.
+    Shared with scripts/funding_stability_grvt.py."""
     end = raw["fetched_ms"] - raw["fetched_ms"] % H
     start = raw["start_ms"] - raw["start_ms"] % H + H
     rows = []
     for p in raw["pairs"]:
-        g = fs.hourly_gap(p["aster"], hourly_prints(p["edgex"]), p["interval_h"], start, end)
+        g = fs.hourly_gap(p["aster"], hourly_prints(p[key]), p["interval_h"], start, end)
         a = fs.analyse(g, round_trip_bps)
         if a is None:
             continue
         last24 = fs._mean(g[-24:])
         rows.append({"key": p["key"], "kind": p["kind"], "interval_h": p["interval_h"],
-                     "edgex_interval_h": p["edgex_interval_h"], **a, "now24_apr": (last24 or 0) * 876000,
-                     "aster_vol": p["aster_vol"], "edgex_vol": p["edgex_vol"],
-                     "class": classify(a, p["aster_vol"], p["edgex_vol"])})
+                     f"{key}_interval_h": p[f"{key}_interval_h"], **a, "now24_apr": (last24 or 0) * 876000,
+                     "aster_vol": p["aster_vol"], f"{key}_vol": p[f"{key}_vol"],
+                     "class": classify(a, p["aster_vol"], p[f"{key}_vol"])})
     days = (end - start) / 86_400_000
-    side = {1: "S.Ast/L.edgeX", -1: "L.Ast/S.edgeX"}
+    side = {1: f"S.Ast/L.{venue}", -1: f"L.Ast/S.{venue}"}
 
     def line(r):
         return (f"| {r['key']} | {side[r['dir']]} | {r['mean_apr']:.0f} | {r['capture_apr']:+.0f} | {r['eff']:.2f} | "
                 f"{r['days_right']:.0%} | {r['flips_30d']:.0f} | {r['top5']:.0%} | {r['peak24_apr']:.0f} | "
                 f"{r['now24_apr']:+.0f} | {r['interval_h']:g}h | ${r['aster_vol'] / 1e3:,.0f}k | "
-                f"${r['edgex_vol'] / 1e3:,.0f}k |")
+                f"${r[key + '_vol'] / 1e3:,.0f}k |")
     hdr = ("| pair | side | mean %/yr | capture %/yr | eff | days right | flips/30d | top5% | peak 24h %/yr | "
-           "last 24h %/yr | Aster int | Aster vol | edgeX vol |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+           f"last 24h %/yr | Aster int | Aster vol | {venue} vol |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     stable = sorted((r for r in rows if r["class"] == "STABLE"), key=lambda r: -r["capture_apr"])
     avoid = sorted((r for r in rows if r["class"] == "AVOID"), key=lambda r: -r["peak24_apr"])
     best = sorted(rows, key=lambda r: -r["capture_apr"])[:25]
     held = [r for r in rows if r["key"] in HELD]
-    md = [f"# Funding-gap stability, Aster vs edgeX — {days:.0f} days to "
+    md = [f"# Funding-gap stability, Aster vs {venue} — {days:.0f} days to "
           f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(end / 1000))}",
           "",
-          f"{len(rows)} pairs with enough history. Gap = Aster − edgeX funding per hour, annualised (edgeX settles "
-          f"every 4h; each settlement is spread over its interval); side = the side the {days:.0f}-day average "
+          f"{len(rows)} pairs with enough history. Gap = Aster − {venue} funding per hour, annualised (each "
+          f"settlement is spread over its own interval); side = the side the {days:.0f}-day average "
           f"favours. capture = a rule-based strategy (in while the trailing 24h and 72h gaps agree, out when they "
           f"don't, {round_trip_bps:g}bp per round trip, earning the next hour) — what holding it would actually "
           f"have made. eff = |net| / gross: 1 never against you. top5% = share of the favourable carry earned in "
@@ -193,7 +196,7 @@ def report(raw: dict, round_trip_bps: float = ROUND_TRIP_BPS) -> tuple[str, list
           "", f"## Looks attractive — avoid ({len(avoid)})",
           "peak trailing-24h gap ≥80%/yr but flips, spikes or can't be traded (either venue <$50k volume).",
           "", "| pair | why | peak 24h %/yr | capture %/yr |\n|---|---|---|---|"] + [
-          f"| {r['key']} | {_why_avoid(r, r['aster_vol'], r['edgex_vol'])} | {r['peak24_apr']:.0f} | "
+          f"| {r['key']} | {_why_avoid(r, r['aster_vol'], r[key + '_vol'], venue)} | {r['peak24_apr']:.0f} | "
           f"{r['capture_apr']:+.0f} |" for r in avoid] + [
           "", "## Best 25 by rule-based capture", "", hdr] + [line(r) for r in best] + [
           "", "## Names you've traded", "", hdr] + [line(r) for r in held]

@@ -1,6 +1,6 @@
 # Funding-gap stability, Aster vs edgeX — 30 days to 2026-12-11 11:00 UTC
 
-150 pairs with enough history. Gap = Aster − edgeX funding per hour, annualised (edgeX settles every 4h; each settlement is spread over its interval); side = the side the 30-day average favours. capture = a rule-based strategy (in while the trailing 24h and 72h gaps agree, out when they don't, 40bp per round trip, earning the next hour) — what holding it would actually have made. eff = |net| / gross: 1 never against you. top5% = share of the favourable carry earned in the best 5% of hours. Volumes are 24h quote volume at fetch time.
+150 pairs with enough history. Gap = Aster − edgeX funding per hour, annualised (each settlement is spread over its own interval); side = the side the 30-day average favours. capture = a rule-based strategy (in while the trailing 24h and 72h gaps agree, out when they don't, 40bp per round trip, earning the next hour) — what holding it would actually have made. eff = |net| / gross: 1 never against you. top5% = share of the favourable carry earned in the best 5% of hours. Volumes are 24h quote volume at fetch time.
 
 ## Stable — hold-able carry (0)
 mean ≥20%/yr, eff ≥0.6, ≥75% of days on the right side, capture ≥10%/yr, volume ≥$100k on both venues.
