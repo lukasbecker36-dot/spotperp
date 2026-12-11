@@ -53,7 +53,7 @@ SCORE_HISTORY_DB = DATA_DIR / "arb_scores.db"
 EQUITY_SNAPSHOT_MINUTES = float(os.environ.get("EQUITY_SNAPSHOT_MINUTES", "15"))   # /equity history (control bot)                    # /screen scores per scan, for /scores
 TRADER_HEARTBEAT_FILE = DATA_DIR / "trader_heartbeat.json"
 TRADING_ENABLED = os.environ.get("TRADING_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off", "")
-MAX_POSITION_USD = _f("MAX_POSITION_USD", 2000)            # per-leg notional cap for one /enter
+MAX_POSITION_USD = _f("MAX_POSITION_USD", 0)               # per-leg notional cap (entry + adds); 0 = no cap
 ENTRY_DEFAULT_MIN_EDGE_BPS = _f("ENTRY_DEFAULT_MIN_EDGE_BPS", 0)   # basis edge floor when /enter gives none
 ENTRY_TIMEOUT_MINUTES = _f("ENTRY_TIMEOUT_MINUTES", 60)
 ENTRY_MAX_CLIP_USD = _f("ENTRY_MAX_CLIP_USD", 100)         # largest resting maker clip

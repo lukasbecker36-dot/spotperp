@@ -33,6 +33,7 @@ ROW = {"key": "AERO", "aster_symbol": "AEROUSDT", "kind": "coin", "direction": 0
 
 
 async def test_enter_queues_with_defaults(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "MAX_POSITION_USD", 2000)
     conn = store.connect(tmp_path / "t.db")
     monkeypatch.setattr(tc, "_queue_and_wait", _fake_queue)
     out = await tc.cmd_enter(conn, ["aero", "300", "-2", "lev=2"], find_row, [ROW])
@@ -86,7 +87,11 @@ async def test_enter_on_a_held_pair_adds_to_it(tmp_path, monkeypatch):
     # Not the other way: that would shrink it.
     assert "use /exit" in await tc.cmd_enter(conn, ["AERO", "200", "short"], find_row, [ROW])
     # Not past the per-position cap, counted on what's held plus the add.
-    assert "over the cap" in await tc.cmd_enter(conn, ["AERO", str(config.MAX_POSITION_USD)], find_row, [ROW])
+    monkeypatch.setattr(config, "MAX_POSITION_USD", 2000)
+    assert "over the cap" in await tc.cmd_enter(conn, ["AERO", "2000"], find_row, [ROW])
+    monkeypatch.setattr(config, "MAX_POSITION_USD", 0)                  # 0 = no cap (the default)
+    assert "over the cap" not in await tc.cmd_enter(conn, ["AERO", "50000"], find_row, [ROW])
+    assert calls.pop()[1]["notional"] == 50000.0
     # Not while it is still working.
     store.update(conn, pid, state=store.EXITING)
     assert "wait for it" in await tc.cmd_enter(conn, ["AERO", "100"], find_row, [ROW])

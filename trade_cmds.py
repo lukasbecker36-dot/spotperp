@@ -179,7 +179,7 @@ async def cmd_enter(conn, args: list[str], find_row, rows) -> str:
                     f"shrink it — use /exit {held['id']} instead")
         lg = store.legs(conn, held["id"])
         cur = abs(lg["aster"].qty) * (lg["aster"].avg or 0)
-        if cur + notional > config.MAX_POSITION_USD:
+        if config.MAX_POSITION_USD and cur + notional > config.MAX_POSITION_USD:
             return (f"adding ${notional:,.0f} would take #{held['id']} to ~${cur + notional:,.0f} a leg, over the "
                     f"cap ${config.MAX_POSITION_USD:,.0f} (MAX_POSITION_USD)")
         add_maker = kv.get("maker", "").lower() or config.ENTRY_DEFAULT_MAKER
@@ -195,7 +195,7 @@ async def cmd_enter(conn, args: list[str], find_row, rows) -> str:
                 f"{_dir(held['direction'])}, maker on {add_maker.upper()}, edge floor {floor:+g}bp. "
                 f"Fills arrive as alerts; /cancel {held['id']} stops the add (what's held stays).") + (
             "\n" + w if (w := fa.settlement_line(fa.aster_settlement(row, held["direction"]))) else "")
-    if notional > config.MAX_POSITION_USD:
+    if config.MAX_POSITION_USD and notional > config.MAX_POSITION_USD:
         return f"${notional:,.0f} is over the per-entry cap ${config.MAX_POSITION_USD:,.0f} (MAX_POSITION_USD)"
     a = dict(_pair_args(row), direction=direction, maker=maker, notional=notional, min_edge=min_edge,
              leverage=lev, minutes=mins)
