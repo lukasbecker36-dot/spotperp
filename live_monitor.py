@@ -181,12 +181,44 @@ class Engine:
             await self._score_alerts(rows, now, settings)
         except Exception:
             log.exception("score alerts failed")
+        try:
+            await self._dislocation_alerts(rows, settings)
+        except Exception:
+            log.exception("dislocation alerts failed")
         if settings["alerts"]:
             msgs = fa.plan_alerts(rows, self.alerts, now, min_apr=settings["min_apr"], min_vol=settings["min_vol"])
             for m in msgs:
                 log.info("alert: %s", m.splitlines()[0])
                 await self.notifier.alert(m)
             _write_json(config.FUNDING_ALERT_STATE_FILE, self.alerts.dump())
+
+    async def _dislocation_alerts(self, rows: list[fa.Row], settings: dict) -> None:
+        """Ping a tradeable dislocation once per pair, re-armed when it clears (fa.dislocation_trade)."""
+        if not settings.get("disloc_alerts", True):
+            return
+        min_bps = float(settings.get("disloc_min_bps", config.DISLOCATION_ALERT_MIN_BPS))
+        try:
+            bstats = json.loads(config.BASIS_STATS_FILE.read_text()).get("pairs") or {}
+        except (FileNotFoundError, ValueError):
+            bstats = {}
+        alerted = getattr(self, "_disloc_alerted", None)
+        if alerted is None:
+            alerted = self._disloc_alerted = set()
+        for r in rows:
+            if r.hl_oi_capped:
+                continue
+            d = r.to_dict()
+            t = fa.dislocation_trade(d, bstats.get(r.key))
+            if t is None:
+                alerted.discard(r.key)                   # cleared: re-arm
+                continue
+            if (r.key in alerted or t["expected"] is None or t["expected"] < min_bps
+                    or r.aster_vol < config.FUNDING_ALERT_MIN_ASTER_VOL):
+                continue
+            alerted.add(r.key)
+            msg = fa.format_dislocation_alert(d, t)
+            log.info("dislocation alert: %s", msg.splitlines()[0])
+            await self.notifier.alert(msg)
 
     async def _score_alerts(self, rows: list[fa.Row], now: int, settings: dict) -> None:
         """Record every pair's /screen score (for /scores) and alert on a crossing of /alert score LEVEL."""

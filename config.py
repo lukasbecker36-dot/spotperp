@@ -159,6 +159,10 @@ FUNDING_TIMING_AFTER_MINUTES = _f("FUNDING_TIMING_AFTER_MINUTES", 20)
 DISLOCATION_OVER_P90_BPS = _f("DISLOCATION_OVER_P90_BPS", 15)
 DISLOCATION_MOVE_BPS = _f("DISLOCATION_MOVE_BPS", 150)
 DISLOCATION_MOVE_MINUTES = _f("DISLOCATION_MOVE_MINUTES", 30)
+# Dislocation ALERT (/alert disloc on|off|N): a flagged pair that is also worth it — held entry edge + the 24h
+# median exit edge − round-trip maker fees ≥ N bp (default below) — and that Aster trades ≥
+# FUNDING_ALERT_MIN_ASTER_VOL a day. Once per pair until the dislocation clears.
+DISLOCATION_ALERT_MIN_BPS = _f("DISLOCATION_ALERT_MIN_BPS", 20)
 SCREEN_EDGE_HOLD_SECONDS = _f("SCREEN_EDGE_HOLD_SECONDS", 120)
 # Score alerts (/alert score N): a pair's /screen score at/above N for SCORE_ALERT_SUSTAIN_SECONDS alerts
 # once; it re-arms after SCORE_ALERT_REARM_MINUTES below. /scores replays the recorded scores.

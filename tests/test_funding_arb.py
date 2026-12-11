@@ -635,3 +635,56 @@ def test_alert_carry_mode_setting(tmp_path, monkeypatch):
     assert "carry mode SLOW" in bot._cmd_alert(["carry", "slow"]) and fa.load_settings()["carry_mode"] == "slow"
     assert "usage" in bot._cmd_alert(["carry", "medium"])
     assert "eff ≥ 0.5" in bot._cmd_alert([])
+
+
+async def test_dislocation_alert_fires_once_and_rearms(tmp_path, monkeypatch):
+    import json as _json
+    monkeypatch.setattr(config, "SCREEN_EDGE_HOLD_SECONDS", 120)
+    monkeypatch.setattr(config, "DISLOCATION_OVER_P90_BPS", 15)
+    monkeypatch.setattr(config, "DISLOCATION_MOVE_BPS", 150)
+    monkeypatch.setattr(config, "DISLOCATION_MOVE_MINUTES", 30)
+    monkeypatch.setattr(config, "FUNDING_ALERT_MIN_ASTER_VOL", 100_000)
+    st = {"ab_hm": {"24h": [-10.0, 0.0, 10.0], "n": {"24h": 100}},       # short-Aster entry p90 +10
+          "aa_hm": {"24h": [-5.0, 2.0, 8.0], "n": {"24h": 100}}}         # short-Aster exit = -basis: median -2
+    bf = tmp_path / "b.json"
+    bf.write_text(_json.dumps({"pairs": {"XYZ": st}}))
+    monkeypatch.setattr(config, "BASIS_STATS_FILE", bf)
+    import live_monitor
+    hold = fa.EdgeHold()
+    e = live_monitor.Engine.__new__(live_monitor.Engine)
+
+    class N:
+        msgs: list = []
+
+        async def alert(self, m):
+            self.msgs.append(m)
+    e.notifier = N()
+
+    def scan(i, hl, aster_bid):
+        r = _row()
+        r.aster_bid, r.aster_ask, r.hl_bid, r.hl_ask, r.hl_mid = aster_bid, aster_bid + 0.02, hl - 0.01, hl + 0.01, hl
+        hold.update([r], i * 60_000)
+        return r
+    for i, hl in enumerate([100.0] * 5 + [98.0, 97.0, 96.6, 96.6, 96.6]):
+        r = scan(i, hl, 96.6 * 1.004 if i >= 7 else hl)
+        await e._dislocation_alerts([r], {})
+    assert len(e.notifier.msgs) == 1                                     # once, not every scan
+    m = e.notifier.msgs[0]
+    assert m.startswith("🌀 DISLOCATION XYZ — short Aster / long HL: HL -3.4% in") and "Aster lagging" in m
+    assert "/enter XYZ 500 30 short" in m and "lock=10" in m and "after 10bp fees" in m
+    r = scan(10, 96.6, 96.6)                                             # lag closed: re-arms
+    await e._dislocation_alerts([r], {})
+    assert "XYZ" not in e._disloc_alerted
+    await e._dislocation_alerts([r], {"disloc_alerts": False})
+    assert len(e.notifier.msgs) == 1
+
+
+def test_alert_disloc_setting(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "FUNDING_SETTINGS_FILE", tmp_path / "s.json")
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    bot = control_bot.ControlBot.__new__(control_bot.ControlBot)
+    assert "dislocation alerts ON" in bot._cmd_alert([])
+    assert "dislocation alerts OFF" in bot._cmd_alert(["disloc", "off"])
+    out = bot._cmd_alert(["disloc", "30"])
+    assert "dislocation alerts ON" in out and "≥30bp expected after fees" in out
+    assert "usage" in bot._cmd_alert(["disloc", "lots"])

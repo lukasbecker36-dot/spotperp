@@ -38,6 +38,7 @@ HELP = """Funding arb (Aster <-> Hyperliquid perps) — screener, alerts and a m
 /screen all [n] — every pair, including ones whose now/24h/3d gaps disagree
 /pair SYMBOL — one pair in detail (BTC, kPEPE, TSLA, xyz:TSLA, ASTERUSDT)
 /alert — alert settings; /alert on|off; /alert 30 (min net %/yr); /alert vol 1000000 (min 24h volume)
+/alert disloc on|off|N — ping tradeable basis dislocations (Aster lagging a sharp HL move, ≥N bp expected after fees)
 /alert carry slow|fast — slow: pair direction (and the 'funding turned against you' alert) from the 3d/7d gaps
 /alert score LEVEL|auto|off — alert when a pair's /screen score holds at/above LEVEL · /scores [days] — how often each level fires
 /equity [days] — account value of both sub-accounts, daily change and chart · /recon — the bot's legs vs the venues
@@ -100,6 +101,14 @@ def _basis_stats() -> dict:
         return json.loads(config.BASIS_STATS_FILE.read_text()).get("pairs") or {}
     except (FileNotFoundError, ValueError):
         return {}
+
+
+def _isfloat(x: str) -> bool:
+    try:
+        float(x)
+        return True
+    except ValueError:
+        return False
 
 
 def find_row(rows: list[dict], query: str) -> dict | None:
@@ -313,6 +322,15 @@ class ControlBot:
     def _cmd_alert(self, args: list[str]) -> str:
         if args and args[0].lower() == "score":
             return self._alert_score(args[1:])
+        if args and args[0].lower() == "disloc":
+            a2 = args[1].lower() if len(args) > 1 else ""
+            if a2 in ("on", "off"):
+                fa.save_settings(disloc_alerts=a2 == "on")
+            elif a2 and _isfloat(a2):
+                fa.save_settings(disloc_alerts=True, disloc_min_bps=float(a2))
+            elif a2:
+                return "usage: /alert disloc on|off|MIN_BPS (expected basis after fees, default 20)"
+            args = []
         if args and args[0].lower() == "carry":
             if len(args) < 2 or args[1].lower() not in ("slow", "fast"):
                 return ("usage: /alert carry slow|fast — slow: a pair's direction comes from the 3-day and 7-day "
@@ -346,7 +364,12 @@ class ControlBot:
                 + ("direction from the 3-day and 7-day gaps (/alert carry fast for now/24h/3d)"
                    if s.get("carry_mode") == "slow" else
                    "direction from the now/24h/3d gaps (/alert carry slow for 3d/7d: holds through daily flips)")
-                + "\n" + self._score_alert_line(s))
+                + "\n" + self._score_alert_line(s) + "\n"
+                + (f"dislocation alerts ON: Aster lagging an HL move (≥{config.DISLOCATION_MOVE_BPS / 100:g}% in "
+                   f"{config.DISLOCATION_MOVE_MINUTES:g}m), entry ≥{config.DISLOCATION_OVER_P90_BPS:g}bp over its 24h "
+                   f"p90, ≥{float(s.get('disloc_min_bps', config.DISLOCATION_ALERT_MIN_BPS)):g}bp expected after "
+                   f"fees, Aster ≥${config.FUNDING_ALERT_MIN_ASTER_VOL / 1e3:,.0f}k/day (/alert disloc off|N)"
+                   if s.get("disloc_alerts", True) else "dislocation alerts OFF (/alert disloc on)"))
 
     @staticmethod
     def _score_alert_line(s: dict) -> str:

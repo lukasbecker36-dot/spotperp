@@ -547,6 +547,36 @@ def dislocation(r: dict, bstats: dict | None) -> dict | None:
             "minutes": held.get("move_secs", 0) / 60}
 
 
+def dislocation_trade(r: dict, bstats: dict | None) -> dict | None:
+    """A dislocation (dislocation()) priced as a trade: expected basis kept = held entry edge + the 24h median
+    exit edge (where a normal exit lands once the lag closes) − maker fees both ways. None if not flagged."""
+    x = dislocation(r, bstats)
+    if not x:
+        return None
+    d = x["direction"]
+    ex = basis.maker_pcts(bstats, d, "exit")[0]
+    exit_p50 = ex[1] if ex else None
+    fees = 2 * (taker_fee_aster(r.get("kind", "coin")) + maker_fee_hl(r.get("kind", "coin"))) * 1e4
+    expected = x["entry"] + exit_p50 - fees if exit_p50 is not None else None
+    return {**x, "exit_p50": exit_p50, "fees": fees, "expected": expected}
+
+
+def format_dislocation_alert(r: dict, t: dict) -> str:
+    d = t["direction"]
+    side = "short" if d > 0 else "long"
+    floor = math.floor(t["entry"] - 10)
+    s = aster_settlement(r, d)
+    warn = settlement_line(s)
+    return (f"🌀 DISLOCATION {r['key']} — {direction_label(d)}: HL {t['move_bps'] / 100:+.1f}% in {t['minutes']:.0f}m, "
+            f"Aster lagging.\n"
+            f"entry (HL maker, held {config.SCREEN_EDGE_HOLD_SECONDS / 60:g}m) {t['entry']:+.0f}bp vs 24h p90 "
+            f"{t['p90']:+.0f} / median {t['p50']:+.0f}; exit median {_b(t['exit_p50'])} → ~{t['expected']:+.0f}bp "
+            f"of basis after {t['fees']:.0f}bp fees. Aster vol ${r['aster_vol'] / 1e3:,.0f}k.\n"
+            + (warn + "\n" if warn else "")
+            + f"A basis trade of hours: /pair {r['key']} · /enter {r['key']} 500 {floor} {side} · then "
+              f"/exit ID passive lock=10 once the move stops (don't exit while HL is still moving).")
+
+
 def dislocation_line(r: dict, x: dict) -> str:
     return (f"{r['key']}: {short_dir(x['direction'])} entry {x['entry']:+.0f}bp held vs 24h p90 {x['p90']:+.0f} "
             f"({x['over']:+.0f} over, median {x['p50']:+.0f}) as HL moved {x['move_bps'] / 100:+.1f}% in "
