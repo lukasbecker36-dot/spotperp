@@ -559,24 +559,37 @@ def dislocation_trade(r: dict, bstats: dict | None) -> dict | None:
     ex = basis.maker_pcts(bstats, d, "exit")[0]
     exit_p50 = ex[1] if ex else None
     fees = 2 * (taker_fee_aster(r.get("kind", "coin")) + maker_fee_hl(r.get("kind", "coin"))) * 1e4
-    expected = x["entry"] + exit_p50 - fees if exit_p50 is not None else None
-    return {**x, "exit_p50": exit_p50, "fees": fees, "expected": expected}
+    basis_bp = x["entry"] + exit_p50 - fees if exit_p50 is not None else None
+    # Funding over the hold: an Aster settlement inside DISLOCATION_HOLD_HOURS is paid/charged whole.
+    s = aster_settlement(r, d)
+    funding = s["bp"] if s and s["mins"] <= config.DISLOCATION_HOLD_HOURS * 60 else 0.0
+    expected = basis_bp + funding if basis_bp is not None else None
+    return {**x, "exit_p50": exit_p50, "fees": fees, "basis": basis_bp, "funding": funding, "settle": s,
+            "expected": expected}
 
 
 def format_dislocation_alert(r: dict, t: dict) -> str:
     d = t["direction"]
     side = "short" if d > 0 else "long"
     floor = math.floor(t["entry"] - 10)
-    s = aster_settlement(r, d)
-    warn = settlement_line(s)
+    s = t.get("settle") or aster_settlement(r, d)
+    fund = ""
+    if t.get("funding"):
+        fund = (f"\nfunding: Aster's {s['at']} settlement {'pays' if t['funding'] > 0 else 'charges'} "
+                f"{t['funding']:+.0f}bp ({s['interval']:g}h worth, in {s['mins']:.0f}m) inside the hold → "
+                f"~{t['expected']:+.0f}bp all in")
+    # The command /enter will actually accept: a charging settlement within its hold-off needs at=after/force.
+    blocked = s and s["soon"] and s["bp"] < 0
+    cmd = f"/enter {r['key']} 500 {floor} {side}" + (" force" if blocked else "")
     return (f"🌀 DISLOCATION {r['key']} — {direction_label(d)}: HL {t['move_bps'] / 100:+.1f}% in {t['minutes']:.0f}m, "
             f"Aster lagging.\n"
             f"entry (HL maker, held {config.SCREEN_EDGE_HOLD_SECONDS / 60:g}m) {t['entry']:+.0f}bp vs 24h p90 "
-            f"{t['p90']:+.0f} / median {t['p50']:+.0f}; exit median {_b(t['exit_p50'])} → ~{t['expected']:+.0f}bp "
-            f"of basis after {t['fees']:.0f}bp fees. Aster vol ${r['aster_vol'] / 1e3:,.0f}k.\n"
-            + (warn + "\n" if warn else "")
-            + f"A basis trade of hours: /pair {r['key']} · /enter {r['key']} 500 {floor} {side} · then "
-              f"/exit ID passive lock=10 once the move stops (don't exit while HL is still moving).")
+            f"{t['p90']:+.0f} / median {t['p50']:+.0f}; exit median {_b(t['exit_p50'])} → ~{t['basis']:+.0f}bp "
+            f"of basis after {t['fees']:.0f}bp fees{fund}. Aster vol ${r['aster_vol'] / 1e3:,.0f}k.\n"
+            + f"A basis trade of hours: /pair {r['key']} · {cmd} · then /exit ID passive lock=10 once the move stops "
+              f"(don't exit while HL is still moving)."
+            + (" (force: the settlement's charge is already counted above; at=after would start once the lag "
+               "has likely closed)" if blocked else ""))
 
 
 def dislocation_line(r: dict, x: dict) -> str:

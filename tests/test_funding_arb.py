@@ -696,3 +696,54 @@ def test_exit_timing_ignores_a_trivial_net(monkeypatch):
     # ASTER #17: Aster ~0 at settlement, HL -0.1bp/h against the long-HL... nets -0.5bp: not worth an alert
     d = {"aster_now_h": 0.0, "hl_now_h": 0.00001, "aster_interval_h": 4.0, "next_aster_ms": now + 30 * 60_000}
     assert fa.exit_timing(d, 1, now) is None
+
+
+async def test_dislocation_alert_counts_a_settlement_inside_the_hold(tmp_path, monkeypatch):
+    import json as _json
+    import live_monitor
+    for k, v in (("SCREEN_EDGE_HOLD_SECONDS", 120), ("DISLOCATION_OVER_P90_BPS", 15), ("DISLOCATION_MOVE_BPS", 150),
+                 ("DISLOCATION_MOVE_MINUTES", 30), ("FUNDING_ALERT_MIN_ASTER_VOL", 100_000),
+                 ("DISLOCATION_HOLD_HOURS", 4), ("ASTER_FUNDING_SOON_MINUTES", 60)):
+        monkeypatch.setattr(config, k, v)
+    st = {"ab_hm": {"24h": [-10.0, 0.0, 10.0], "n": {"24h": 100}}, "aa_hm": {"24h": [-5.0, 2.0, 8.0], "n": {"24h": 100}}}
+    bf = tmp_path / "b.json"
+    bf.write_text(_json.dumps({"pairs": {"XYZ": st}}))
+    monkeypatch.setattr(config, "BASIS_STATS_FILE", bf)
+    now = int(time.time() * 1000)
+
+    def flagged(aster_rate_8h):
+        hold = fa.EdgeHold()
+        r = None
+        for i, hl in enumerate([100.0] * 5 + [98.0, 97.0, 96.6, 96.6, 96.6]):
+            r = _row()
+            ab = 96.6 * 1.004 if i >= 7 else hl
+            r.aster_bid, r.aster_ask, r.hl_bid, r.hl_ask, r.hl_mid = ab, ab + 0.02, hl - 0.01, hl + 0.01, hl
+            hold.update([r], i * 60_000)
+        r.aster_now_h, r.hl_now_h, r.aster_interval_h = aster_rate_8h / 8, 0.0, 8.0
+        r.next_aster_ms = now + 23 * 60_000
+        return r
+    # CFX: the short is charged -60bp at the settlement 23 minutes out: ~+28 basis becomes ~-32 -> no alert
+    r = flagged(-0.0060)
+    t = fa.dislocation_trade(r.to_dict(), st)
+    assert t["funding"] == pytest.approx(-60.0) and t["expected"] == pytest.approx(t["basis"] - 60.0)
+    e = live_monitor.Engine.__new__(live_monitor.Engine)
+
+    class N:
+        msgs: list = []
+
+        async def alert(self, m):
+            self.msgs.append(m)
+    e.notifier = N()
+    await e._dislocation_alerts([r], {})
+    assert not e.notifier.msgs
+    # The same settlement PAYING the short +20bp: counted in, and the alert says so (no hold-off: it pays)
+    r = flagged(0.0020)
+    await e._dislocation_alerts([r], {})
+    m = e.notifier.msgs[-1]
+    assert "funding: Aster's" in m and "pays +20bp" in m and "all in" in m and " force" not in m
+    # A small charge that still clears the bar: counted, and the suggested /enter carries force
+    r = flagged(-0.0003)
+    e._disloc_alerted = set()
+    await e._dislocation_alerts([r], {})
+    m = e.notifier.msgs[-1]
+    assert "charges -3bp" in m and "short force" in m

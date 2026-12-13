@@ -167,6 +167,9 @@ DISLOCATION_MOVE_MINUTES = _f("DISLOCATION_MOVE_MINUTES", 30)
 # median exit edge − round-trip maker fees ≥ N bp (default below) — and that Aster trades ≥
 # FUNDING_ALERT_MIN_ASTER_VOL a day. Once per pair until the dislocation clears.
 DISLOCATION_ALERT_MIN_BPS = _f("DISLOCATION_ALERT_MIN_BPS", 20)
+# A dislocation trade is held for hours: an Aster settlement within this long counts in its expected profit
+# (CFX: +27bp of basis, but a -60bp settlement 23 minutes out — a -33bp trade).
+DISLOCATION_HOLD_HOURS = _f("DISLOCATION_HOLD_HOURS", 4)
 SCREEN_EDGE_HOLD_SECONDS = _f("SCREEN_EDGE_HOLD_SECONDS", 120)
 # Score alerts (/alert score N): a pair's /screen score at/above N for SCORE_ALERT_SUSTAIN_SECONDS alerts
 # once; it re-arms after SCORE_ALERT_REARM_MINUTES below. /scores replays the recorded scores.
