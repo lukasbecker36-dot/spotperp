@@ -929,3 +929,72 @@ async def test_position_flat_on_both_venues_is_marked_closed(tmp_path, monkeypat
     assert p["state"] == store.CLOSED and "closed outside the bot" in p["note"]
     assert any("both legs are flat on the venues — marked closed" in a for a in alerts)
     assert not any("differ from the bot's" in a for a in alerts)
+
+
+async def test_an_unknown_order_status_is_not_dropped(env):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn)
+    real = h.query
+    n = {"q": 0}
+
+    async def query(sym, oid):                           # the venue answers 'unknown' twice, then the truth
+        n["q"] += 1
+        st = await real(sym, oid)
+        if n["q"] <= 2:
+            return OrderState(oid, "unknown", 0.0, 0.0)
+        return st
+    h.query = query
+    await ex.run_entry(pid)
+    lg = store.legs(conn, pid)
+    assert lg["hl"].qty == pytest.approx(-lg["aster"].qty) and lg["hl"].qty != 0
+    filled_on_venue = sum(o["filled"] for o in h.orders.values())
+    assert abs(lg["hl"].qty) == pytest.approx(filled_on_venue)       # every venue fill booked
+
+
+async def test_a_fill_the_bot_never_booked_is_closed_after_the_run(env):
+    conn, ex, a, h, books, note = env
+    pid = _new(conn, notional=100.0)
+    stray = {"hl": 0.0}
+    closes = []
+
+    def venue(v):
+        async def positions():
+            q = sum(store.legs(conn, x["id"])[v].qty for x in store.active(conn)) + stray[v if v == "hl" else "x"] \
+                if v == "hl" else sum(store.legs(conn, x["id"])[v].qty for x in store.active(conn))
+            key, f = ("XYZ", "szi") if v == "hl" else ("XYZUSDT", "positionAmt")
+            return {key: {f: str(q)}} if q else {}
+        return positions
+    stray["x"] = 0.0
+    a.positions, h.positions = venue("aster"), venue("hl")
+    real_q = h.query
+
+    async def query(sym, oid):                           # a lost order fills 0.5 on HL during the run
+        stray["hl"] = -0.5
+        return await real_q(sym, oid)
+    h.query = query
+    real_t = h.taker
+
+    async def taker(sym, side, qty, cap, reduce_only=False):
+        st = await real_t(sym, side, qty, cap, reduce_only)
+        if reduce_only and side == "BUY" and qty == pytest.approx(0.5):
+            closes.append(qty)
+            stray["hl"] = 0.0
+        return st
+    h.taker = taker
+    await ex.run_entry(pid)
+    assert closes == [pytest.approx(0.5)]
+    assert any("held -0.5 the bot never booked" in m and "closed it (BUY 0.5)" in m for m in note.msgs)
+
+
+def test_naked_unmanaged_legs_are_flagged(tmp_path, monkeypatch):
+    import json as _json
+    import trader as trmod
+    snap = tmp_path / "s.json"
+    snap.write_text(_json.dumps({"rows": [{"key": "kLUNC", "aster_symbol": "1000LUNCUSDT"},
+                                          {"key": "XYZ", "aster_symbol": "XYZUSDT"}]}))
+    monkeypatch.setattr(config, "FUNDING_SNAPSHOT_FILE", snap)
+    ap = {"XYZUSDT": {"positionAmt": "-10"}}
+    hp = {"kLUNC": {"szi": "2000"}, "XYZ": {"szi": "10"}}
+    msgs = trmod.Trader._naked_legs(ap, hp, {}, {})
+    assert len(msgs) == 1 and msgs[0].startswith("🚨 NAKED: HL kLUNC +2000 has no matching Aster leg")
+    assert trmod.Trader._naked_legs({}, {"kLUNC": {"szi": "2000"}}, {}, {"kLUNC": 2000}) == []   # managed

@@ -375,6 +375,11 @@ class Trader:
                 await self._ensure_stops(p, ap, hp)
             await self._exit_alerts(p)
         unmanaged = [s for s in ap if s not in managed_a] + [c for c in hp if c not in managed_h]
+        # A leg with no opposite leg on the other venue is NAKED, not just unmanaged: say so loudly, every
+        # 30 min, until it's closed or adopted (kLUNC: HL +2000 sat unhedged with only a once-a-day ℹ️).
+        for msg in self._naked_legs(ap, hp, managed_a, managed_h):
+            if self._once("naked-" + msg, 1800):
+                await self.n.alert(msg)
         if unmanaged and self._once("unmanaged-" + ",".join(sorted(unmanaged)), 86400):
             await self.n.alert("ℹ️ positions on the arb sub-accounts the trader doesn't manage: "
                                + ", ".join(sorted(unmanaged)) + ". /adopt SYMBOL to bring a pair under management.")
@@ -402,6 +407,36 @@ class Trader:
         store.journal(self.conn, f"#{p['id']} scheduled {what} started")
         await self.n.alert(f"⏰ arb #{p['id']} {p['key']}: scheduled {what} started. /orders to follow it, "
                            f"/exit {p['id']} cancel to stop.")
+
+    @staticmethod
+    def _naked_legs(ap: dict, hp: dict, managed_a: dict, managed_h: dict) -> list[str]:
+        try:
+            rows = json.loads(config.FUNDING_SNAPSHOT_FILE.read_text()).get("rows") or []
+        except (FileNotFoundError, ValueError):
+            rows = []
+        a_of = {r["key"]: r["aster_symbol"] for r in rows}
+        h_of = {v: k for k, v in a_of.items()}
+        out = []
+        for coin, row in hp.items():
+            if coin in managed_h:
+                continue
+            q = float(row.get("szi") or 0)
+            sym = a_of.get(coin)
+            aq = float((ap.get(sym) or {}).get("positionAmt") or 0) if sym else 0.0
+            if not aq or aq * q > 0 or abs(abs(aq) - abs(q)) > 0.1 * abs(q):
+                out.append(f"🚨 NAKED: HL {coin} {q:+g} has no matching Aster leg"
+                           + (f" ({sym} {aq:+g})" if aq else "") + " and the trader doesn't manage it. "
+                           f"Close it on HL by hand, or /adopt {coin} once both legs match.")
+        for sym, row in ap.items():
+            if sym in managed_a:
+                continue
+            q = float(row.get("positionAmt") or 0)
+            coin = h_of.get(sym)
+            hq = float((hp.get(coin) or {}).get("szi") or 0) if coin else 0.0
+            if not hq:
+                out.append(f"🚨 NAKED: Aster {sym} {q:+g} has no HL leg and the trader doesn't manage it. "
+                           f"Close it on Aster by hand.")
+        return out
 
     async def _one_leg_gone(self, p, lg, va: float, vh: float, step: float) -> bool:
         """One leg flat on its venue while the bot holds it and the other leg is still open: the stop fired or

@@ -61,6 +61,53 @@ class Executor:
         self._mids: dict[int, list[tuple[float, float]]] = {}
         self._prompted: dict[int, float] = {}
 
+    async def _venue_excess(self, p) -> dict[str, float] | None:
+        """Venue position minus what the bot holds on its books, per leg, for this pair's symbols (all active
+        positions on them). None if the venues can't be read (or a test double has no positions())."""
+        try:
+            ap = await self.v.aster.positions()
+            hp = await self.v.hl.positions()
+        except Exception:
+            return None
+        out = {}
+        for venue, rows, sym, field in (("aster", ap, p["aster_symbol"], "positionAmt"), ("hl", hp, p["hl_coin"], "szi")):
+            vq = float((rows.get(sym) or {}).get(field) or 0)
+            bq = sum(store.legs(self.conn, q["id"])[venue].qty for q in store.active(self.conn)
+                     if (q["aster_symbol"] if venue == "aster" else q["hl_coin"]) == sym)
+            out[venue] = vq - bq
+        return out
+
+    async def _reconcile_run(self, p, before: dict[str, float] | None, what: str) -> None:
+        """After an entry/exit run: anything that filled on a venue during the run without the bot booking it
+        (an order it lost track of — kLUNC: HL +2000 left naked, no alert) is closed at once and reported. Only
+        the change DURING the run counts, so a position opened by hand on the same coin is never touched."""
+        if before is None:
+            return
+        after = await self._venue_excess(p)
+        if after is None:
+            return
+        step = self.v.step(p)
+        for venue in ("aster", "hl"):
+            stray = after[venue] - before[venue]
+            if abs(stray) < step * 0.999:
+                continue
+            side = "SELL" if stray > 0 else "BUY"
+            sym = Venues.sym(p, venue)
+            b = await self.v.book(p, venue)
+            got = 0.0
+            if b and b.bid:
+                cap = am.slip_px(b.touch(side), side, config.UNWIND_SLIP_BPS * 3)
+                try:
+                    st = await self.v.t(venue).taker(sym, side, abs(stray), cap, reduce_only=True)
+                    got = st.filled
+                except (TradeError, AmbiguousOrder) as e:
+                    log.warning("reconcile close %s %s: %s", venue, sym, e)
+            left = abs(stray) - got
+            await self.say(f"🚨 arb #{p['id']} {p['key']}: after the {what}, {venue} held {stray:+g} the bot never "
+                           f"booked (an order it lost track of filled) — "
+                           + (f"closed it ({side} {got:g})." if left < step * 0.999 else
+                              f"tried to close it, {left:g} still open: CLOSE IT BY HAND on {venue} ({sym})."))
+
     async def _salvage(self, p, m: str, m_sym: str, order, absorb, hedge) -> None:
         """After an unexpected error in a run: cancel its resting maker order and hedge what filled (best
         effort, each step on its own — one failing must not skip the other)."""
@@ -189,6 +236,7 @@ class Executor:
         step, min_usd = self.v.step(p), self.v.min_notional(p)
         floor = p["min_edge_bps"] if p["min_edge_bps"] is not None else config.ENTRY_DEFAULT_MIN_EDGE_BPS
         store.update(self.conn, pid, state=store.ENTERING)
+        venue_before = await self._venue_excess(p)
         await self.v.books.watch(p["aster_symbol"], p["hl_coin"])
         if not adding:                                  # an add keeps the position's margin mode and leverage
             await self._set_margin(p)
@@ -361,8 +409,10 @@ class Executor:
                 else:
                     st = await mt.query(m_sym, order.order_id)
                     absorb(st)
-                    if not st.is_open:
+                    if st.status in ("filled", "cancelled", "rejected"):
                         order = None
+                    elif not st.is_open:
+                        pass                            # 'unknown' (venue lag): keep tracking it, never drop it
                     else:
                         open_qty = order_qty - seen
                         # The edge of the order AS IT RESTS (its price, not the touch it would rejoin at)
@@ -395,6 +445,7 @@ class Executor:
             if got + 1e-9 < unhedged:
                 await self.say(f"⚠️ arb #{pid} {p['key']}: {unhedged - got:g} left over on {m} (under the "
                                f"{step:g} step) couldn't be closed — /recon, close it by hand")
+        await self._reconcile_run(p, venue_before, "entry")
         self._record_run(p, run, why)
         await self._finish_entry(pid, why, start_fill, run)
 
@@ -617,6 +668,7 @@ class Executor:
         m_sym, t_sym = Venues.sym(p, m), Venues.sym(p, t)
         step, min_usd = self.v.step(p), self.v.min_notional(p)
         store.update(self.conn, pid, state=store.EXITING, exit_mode="passive", exit_target_bps=target, exit_qty=qty)
+        venue_before = await self._venue_excess(p)
         await self.v.books.watch(p["aster_symbol"], p["hl_coin"])
         lg = store.legs(self.conn, pid)
         amount = min(abs(lg["aster"].qty), abs(lg["hl"].qty))
@@ -741,8 +793,10 @@ class Executor:
                 else:
                     st = await mt.query(m_sym, order.order_id)
                     absorb(st)
-                    if not st.is_open:
+                    if st.status in ("filled", "cancelled", "rejected"):
                         order = None
+                    elif not st.is_open:
+                        pass                            # 'unknown' (venue lag): keep tracking it, never drop it
                     else:
                         # The order AS IT RESTS against the other venue's touch now: under target + buffer →
                         # pull it at once (no REPRICE_MIN_SECONDS wait).
@@ -767,6 +821,7 @@ class Executor:
             await self._salvage(p, m, m_sym, order, absorb, hedge)
             await self.say(f"🚨 arb #{pid} {p['key']}: exit stopped by an error ({e!r}); resting order cancelled "
                            f"and fills hedged. /recon to check.")
+        await self._reconcile_run(p, venue_before, "exit")
         self._record_exit_run(p, xr, target, bad_clips, why)
         await self._finish_exit(pid, f"passive exit {why}")
 
